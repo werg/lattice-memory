@@ -3821,7 +3821,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 state_suppression_keys=state_suppression_keys,
             )
             reconstructed = (1.0 - ovf_gate) * reconstructed + ovf_gate * ovf_vals
-            # Inject overflow hit directly into the finest tier's head-group slots (static shape!).
+            # Inject overflow hit directly into the finest tier's head-group slots (static shape, out-of-place for autograd!).
             fine_start = (n_tiers - 1) * n_g
             fine_end = n_tiers * n_g
             ovf_g = ovf_gate  # (N, 1)
@@ -3829,16 +3829,16 @@ class DifferentiableLatticeMemory(nn.Module):
             ovf_hit = ovf_g > 0.0  # (N, 1)
             ovf_sigs = self.compute_signature(ovf_keys)  # (N, d_sig)
 
-            slot_vals[:, fine_start:fine_end, :] = (
+            fine_vals = (
                 (1.0 - ovf_g3) * slot_vals[:, fine_start:fine_end, :]
                 + ovf_g3 * ovf_vals.unsqueeze(1)
             )
-            slot_scores[:, fine_start:fine_end] = torch.maximum(
+            fine_scores = torch.maximum(
                 slot_scores[:, fine_start:fine_end], ovf_g.expand(n_q, n_g)
             )
-            valid_mask[:, fine_start:fine_end] = valid_mask[:, fine_start:fine_end] | ovf_hit
-            fine_valid_f = valid_mask[:, fine_start:fine_end].unsqueeze(-1).to(torch.float32)
-            slot_sigs[:, fine_start:fine_end, :] = (
+            fine_valid = valid_mask[:, fine_start:fine_end] | ovf_hit
+            fine_valid_f = fine_valid.unsqueeze(-1).to(torch.float32)
+            fine_sigs = (
                 F.normalize(
                     (1.0 - ovf_g3) * slot_sigs[:, fine_start:fine_end, :]
                     + ovf_g3 * ovf_sigs.unsqueeze(1),
@@ -3847,7 +3847,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 )
                 * fine_valid_f
             )
-            slot_protos[:, fine_start:fine_end, :] = (
+            fine_protos = (
                 F.normalize(
                     (1.0 - ovf_g3) * slot_protos[:, fine_start:fine_end, :]
                     + ovf_g3 * ovf_keys.unsqueeze(1),
@@ -3856,7 +3856,22 @@ class DifferentiableLatticeMemory(nn.Module):
                 )
                 * fine_valid_f
             )
-            slot_confs[:, fine_start:fine_end] = (1.0 - ovf_g) * slot_confs[:, fine_start:fine_end]
+            fine_confs = (1.0 - ovf_g) * slot_confs[:, fine_start:fine_end]
+
+            if fine_start > 0:
+                slot_vals = torch.cat([slot_vals[:, :fine_start, :], fine_vals], dim=1)
+                slot_scores = torch.cat([slot_scores[:, :fine_start], fine_scores], dim=1)
+                valid_mask = torch.cat([valid_mask[:, :fine_start], fine_valid], dim=1)
+                slot_sigs = torch.cat([slot_sigs[:, :fine_start, :], fine_sigs], dim=1)
+                slot_protos = torch.cat([slot_protos[:, :fine_start, :], fine_protos], dim=1)
+                slot_confs = torch.cat([slot_confs[:, :fine_start], fine_confs], dim=1)
+            else:
+                slot_vals = fine_vals
+                slot_scores = fine_scores
+                valid_mask = fine_valid
+                slot_sigs = fine_sigs
+                slot_protos = fine_protos
+                slot_confs = fine_confs
 
         if iterative_deepening and not torch.compiler.is_compiling() and dev.type != "xla":
             early_exit_frac = float((tier_reached < 2).to(torch.float32).mean().item())
