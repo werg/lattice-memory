@@ -1152,6 +1152,22 @@ def _build_cuda_csr_pair(
     return w_csr, wt_om_csr, wt_om_v_csr
 
 
+def _is_tpu_or_xla(device: torch.device) -> bool:
+    return device.type in ("xla", "tpu")
+
+
+def _unique_1d_safe(
+    x: torch.Tensor, *, sorted: bool = True, return_inverse: bool = False
+) -> Any:
+    """`torch.unique` wrapper safe on TorchTPU (`PrivateUse1` / `tpu`) and XLA devices."""
+    if _is_tpu_or_xla(x.device):
+        res = torch.unique(x.detach().cpu(), sorted=sorted, return_inverse=return_inverse)
+        if isinstance(res, tuple):
+            return tuple(t.to(x.device) for t in res)
+        return res.to(x.device)
+    return torch.unique(x, sorted=sorted, return_inverse=return_inverse)
+
+
 def solve_pcg_rhs(
     indices: torch.Tensor,
     weights: torch.Tensor,
@@ -1246,7 +1262,7 @@ def solve_pcg_rhs(
     can_check_early = (
         tol > 0.0
         and not torch.compiler.is_compiling()
-        and indices.device.type != "xla"
+        and not _is_tpu_or_xla(indices.device)
     )
     if can_check_early:
         b_norm_val = float(b_norm_sq.item())
@@ -3876,7 +3892,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 slot_protos = fine_protos
                 slot_confs = fine_confs
 
-        if iterative_deepening and not torch.compiler.is_compiling() and dev.type != "xla":
+        if iterative_deepening and not torch.compiler.is_compiling() and not _is_tpu_or_xla(dev):
             early_exit_frac = float((tier_reached < 2).to(torch.float32).mean().item())
         else:
             early_exit_frac = 0.0 if tier2_pos else 1.0
@@ -4524,7 +4540,7 @@ class DifferentiableLatticeMemory(nn.Module):
             not unbatched
             and bsz > 1
             and not torch.compiler.is_compiling()
-            and dev.type != "xla"
+            and not _is_tpu_or_xla(dev)
             and bsz * bytes_per_bank > max_chunk_bytes
         ):
             b_chunk = max(1, max_chunk_bytes // max(1, bytes_per_bank))
@@ -5117,7 +5133,7 @@ class DifferentiableLatticeMemory(nn.Module):
                         if not bool(nz.any().item()):
                             continue
                         p_nz = p_flat[nz]
-                        uniq_p, inv_idx = torch.unique(p_nz, return_inverse=True)
+                        uniq_p, inv_idx = _unique_1d_safe(p_nz, return_inverse=True)
                         d_ids = torch.full(
                             (uniq_p.shape[0],), d_idx, device=dev, dtype=torch.int16
                         )
@@ -5207,7 +5223,7 @@ class DifferentiableLatticeMemory(nn.Module):
                     flat_w = deep_w_all.reshape(-1)
                     nz_mask = flat_w > 0.0
                     if bool(nz_mask.any().item()):
-                        uniq_p, inv_nz = torch.unique(flat_p[nz_mask], return_inverse=True)
+                        uniq_p, inv_nz = _unique_1d_safe(flat_p[nz_mask], return_inverse=True)
                         uniq_didx = torch.zeros(uniq_p.shape[0], device=dev, dtype=torch.int16)
                         uniq_didx.scatter_(0, inv_nz, flat_di[nz_mask])
                         uniq_slots = self.delta_state.allocate_deep_slots_head(
@@ -5767,7 +5783,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 flat_w = deep_w_all.reshape(-1)
                 nz_mask = flat_w > 0.0
                 if nz_mask.any():
-                    uniq_p, inv_nz = torch.unique(flat_p[nz_mask], return_inverse=True)
+                    uniq_p, inv_nz = _unique_1d_safe(flat_p[nz_mask], return_inverse=True)
                     n_uniq_deep = uniq_p.shape[0]
                     uniq_didx = torch.zeros(n_uniq_deep, device=dev, dtype=torch.int16)
                     uniq_didx.scatter_(0, inv_nz, flat_di[nz_mask])
