@@ -22,6 +22,8 @@ Implements a production-grade hierarchical multi-head simplicial lattice memory:
 from __future__ import annotations
 
 import math
+import os
+import uuid
 import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -32,6 +34,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from lattice_memory.schema import KBByteAccounting, RetrievedBank
+
+
+def _atomic_torch_save(payload: Any, target: Path) -> None:
+    """Write a torch payload atomically via unique same-directory temp file + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 # SplitMix64-inspired odd multipliers that fit in signed int64 (< 2^63).
 _HASH_C1: int = 0x517CC1B727220A95
@@ -79,7 +99,7 @@ class LatticeConfig:
     max_probe_steps: int = 8
     conflict_tier1_threshold: float = 0.15
     conflict_tier2_threshold: float = 0.35
-    overflow_match_cos: float = 0.85
+    overflow_match_cos: float = 0.995
     storage_dtype: str = "float32"
     auto_compact_threshold: int = 512
 
@@ -993,12 +1013,12 @@ class DistributionalLatticeRouter(nn.Module):
         uniform = 1.0 / float(self.simplex_dim)
         balance = (mean_p - uniform).pow(2).sum(dim=-1).sum()
         # Anti-collapse barrier: maximized when every key collapses toward uniform [1/k, ..., 1/k]
-        # (c_norm = 0 -> penalty = anti_collapse_weight = 0.20 > 0.10), vanishes cleanly for
-        # healthy interior/sharp barycentric routing (c_norm >= 0.35).
+        # (c_norm = 0 -> penalty = anti_collapse_weight = 0.20 > 0.15), vanishes cleanly across
+        # >90% of the simplex interior (c_norm >= 0.05) without pushing interior points to corners.
         if anti_collapse_weight > 0.0:
             p_sq_sum = paths.pow(2).sum(dim=-1)
             c_norm = ((p_sq_sum - uniform) / max(1.0 - uniform, 1e-6)).clamp(0.0, 1.0)
-            collapse_gap = F.relu(1.0 - c_norm / 0.35)
+            collapse_gap = F.relu(1.0 - c_norm / 0.05)
             anti_collapse = float(anti_collapse_weight) * collapse_gap.pow(2).mean()
             balance = balance + anti_collapse
         if log_sigma is not None and sigma_reg_weight > 0.0:
@@ -1793,6 +1813,14 @@ class LatticeMemoryState:
     overflow_ptr: int = 0
     collision_evictions: int = 0
     has_writes: bool = False
+    suppressed_overflow_keys: torch.Tensor | None = None  # (S, key_dim) unit-L2 normalized fp32
+
+    def __post_init__(self) -> None:
+        if self.suppressed_overflow_keys is None:
+            key_dim = int(self.overflow_keys.shape[-1])
+            self.suppressed_overflow_keys = torch.zeros(
+                (0, key_dim), device=self.overflow_keys.device, dtype=torch.float32
+            )
 
     @classmethod
     def empty(
@@ -1832,6 +1860,7 @@ class LatticeMemoryState:
             overflow_ptr=0,
             collision_evictions=0,
             has_writes=False,
+            suppressed_overflow_keys=torch.zeros((0, config.key_dim), device=dev, dtype=torch.float32),
         )
 
     @property
@@ -1865,6 +1894,11 @@ class LatticeMemoryState:
             overflow_ptr=self.overflow_ptr,
             collision_evictions=self.collision_evictions,
             has_writes=self.has_writes,
+            suppressed_overflow_keys=(
+                self.suppressed_overflow_keys.clone()
+                if self.suppressed_overflow_keys is not None
+                else None
+            ),
         )
 
     def to(
@@ -1897,6 +1931,11 @@ class LatticeMemoryState:
             overflow_ptr=self.overflow_ptr,
             collision_evictions=self.collision_evictions,
             has_writes=self.has_writes,
+            suppressed_overflow_keys=(
+                self.suppressed_overflow_keys.to(**dev_kw)
+                if self.suppressed_overflow_keys is not None
+                else None
+            ),
         )
 
     def zero_(self) -> None:
@@ -1917,6 +1956,10 @@ class LatticeMemoryState:
         self.overflow_ptr = 0
         self.collision_evictions = 0
         self.has_writes = False
+        key_dim = int(self.overflow_keys.shape[-1])
+        self.suppressed_overflow_keys = torch.zeros(
+            (0, key_dim), device=self.device, dtype=torch.float32
+        )
 
     def table_telemetry(self, *, min_mass_threshold: float = 1e-5) -> dict[str, float]:
         """Compute exact load factor, linear-probe displacement, and overflow telemetry."""
@@ -2126,13 +2169,92 @@ class LatticeMemoryState:
         return assigned
 
     @torch.no_grad()
-    def add_overflow(
+    def purge_overflow_keys(
+        self,
+        keys: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> int:
+        """Remove any overflow entries matching any key in `keys` (`cos >= cos_threshold`) and compact."""
+        if self.overflow_count == 0 or keys.numel() == 0:
+            return 0
+        dev = self.device
+        key_dim = int(self.overflow_keys.shape[-1])
+        k_norm = F.normalize(
+            keys.reshape(-1, key_dim).to(device=dev, dtype=torch.float32), dim=-1, eps=1e-8
+        )
+        old_cnt = self.overflow_count
+        ovf_k = self.overflow_keys[:old_cnt]
+        thr = float(cos_threshold)
+        matched = torch.zeros(old_cnt, device=dev, dtype=torch.bool)
+        n_in = k_norm.shape[0]
+        for s in range(0, n_in, 1024):
+            sims = ovf_k @ k_norm[s : s + 1024].transpose(0, 1)
+            matched |= sims.amax(dim=-1) >= thr
+        if not bool(matched.any().item()):
+            return 0
+        keep_idx = (~matched).nonzero(as_tuple=False).squeeze(-1)
+        new_cnt = int(keep_idx.numel())
+        if new_cnt > 0:
+            self.overflow_keys[:new_cnt] = self.overflow_keys[keep_idx]
+            self.overflow_values[:new_cnt] = self.overflow_values[keep_idx]
+            self.overflow_omegas[:new_cnt] = self.overflow_omegas[keep_idx]
+        self.overflow_keys[new_cnt:old_cnt] = 0
+        self.overflow_values[new_cnt:old_cnt] = 0
+        self.overflow_omegas[new_cnt:old_cnt] = 0
+        self.overflow_count = new_cnt
+        cap = max(1, int(self.overflow_keys.shape[0]))
+        self.overflow_ptr = new_cnt % cap
+        return old_cnt - new_cnt
+
+    @torch.no_grad()
+    def record_suppressed_overflow_keys(
+        self,
+        keys: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> None:
+        """Record keys whose stale overflow entries in earlier read-only layers must be masked out."""
+        if keys.numel() == 0:
+            return
+        dev = self.device
+        key_dim = int(self.overflow_keys.shape[-1])
+        k_norm = F.normalize(
+            keys.reshape(-1, key_dim).to(device=dev, dtype=torch.float32), dim=-1, eps=1e-8
+        )
+        thr = float(cos_threshold)
+        # Deduplicate incoming keys among themselves if small batch.
+        if k_norm.shape[0] > 1 and k_norm.shape[0] <= 2048:
+            sim_in = k_norm @ k_norm.transpose(0, 1)
+            # Keep last occurrence of each duplicate cluster.
+            triu = torch.triu(sim_in >= thr, diagonal=1)
+            keep_in = ~triu.any(dim=1)
+            if not bool(keep_in.all().item()):
+                k_norm = k_norm[keep_in]
+        existing = self.suppressed_overflow_keys
+        if existing is None or existing.numel() == 0:
+            self.suppressed_overflow_keys = k_norm.clone()
+            return
+        existing_d = existing.to(device=dev, dtype=torch.float32)
+        n_ex = existing_d.shape[0]
+        is_dup = torch.zeros(k_norm.shape[0], device=dev, dtype=torch.bool)
+        for s in range(0, n_ex, 2048):
+            sims = k_norm @ existing_d[s : s + 2048].transpose(0, 1)
+            is_dup |= sims.amax(dim=-1) >= thr
+        new_keys = k_norm[~is_dup]
+        if new_keys.shape[0] > 0:
+            self.suppressed_overflow_keys = torch.cat([existing_d, new_keys], dim=0)
+
+    @torch.no_grad()
+    def upsert_overflow(
         self,
         keys: torch.Tensor,
         values: torch.Tensor,
         omegas: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
     ) -> int:
-        """Append or overwrite exact overflow cache entries (ring-buffer bounded)."""
+        """Upsert exact overflow cache entries: update matching keys in-place (deduplicating), else append."""
         cap = self.overflow_keys.shape[0]
         if cap == 0 or keys.shape[0] == 0:
             return 0
@@ -2140,19 +2262,34 @@ class LatticeMemoryState:
         k_norm = F.normalize(keys.to(device=dev, dtype=torch.float32), dim=-1, eps=1e-8)
         v_cast = values.to(device=dev, dtype=self.overflow_values.dtype)
         om_cast = omegas.to(device=dev, dtype=torch.float32)
+        thr = float(cos_threshold)
 
         added = 0
-        # Update existing near-exact matches in-place first, else append into ring buffer.
         for idx in range(k_norm.shape[0]):
             k_i = k_norm[idx]
             if self.overflow_count > 0:
                 sims = self.overflow_keys[: self.overflow_count] @ k_i
-                best_sim, best_idx = sims.max(dim=0)
-                if float(best_sim.item()) > 0.999:
-                    pos = int(best_idx.item())
+                matches = (sims >= thr).nonzero(as_tuple=False).squeeze(-1)
+                if matches.numel() > 0:
+                    pos = int(matches[0].item())
                     self.overflow_keys[pos] = k_i
                     self.overflow_values[pos] = v_cast[idx]
                     self.overflow_omegas[pos] = om_cast[idx]
+                    if matches.numel() > 1:
+                        # Remove any extra stale duplicate slots for this key.
+                        keep = torch.ones(self.overflow_count, device=dev, dtype=torch.bool)
+                        keep[matches[1:]] = False
+                        keep_idx = keep.nonzero(as_tuple=False).squeeze(-1)
+                        new_cnt = int(keep_idx.numel())
+                        old_cnt = self.overflow_count
+                        self.overflow_keys[:new_cnt] = self.overflow_keys[keep_idx]
+                        self.overflow_values[:new_cnt] = self.overflow_values[keep_idx]
+                        self.overflow_omegas[:new_cnt] = self.overflow_omegas[keep_idx]
+                        self.overflow_keys[new_cnt:old_cnt] = 0
+                        self.overflow_values[new_cnt:old_cnt] = 0
+                        self.overflow_omegas[new_cnt:old_cnt] = 0
+                        self.overflow_count = new_cnt
+                        self.overflow_ptr = new_cnt % cap
                     added += 1
                     continue
             pos = self.overflow_ptr % cap
@@ -2166,6 +2303,18 @@ class LatticeMemoryState:
         if added > 0:
             self.has_writes = True
         return added
+
+    @torch.no_grad()
+    def add_overflow(
+        self,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        omegas: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> int:
+        """Append or overwrite exact overflow cache entries (ring-buffer bounded)."""
+        return self.upsert_overflow(keys, values, omegas, cos_threshold=cos_threshold)
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -2186,10 +2335,25 @@ class LatticeMemoryState:
             "overflow_ptr": self.overflow_ptr,
             "collision_evictions": self.collision_evictions,
             "has_writes": self.has_writes,
+            "suppressed_overflow_keys": (
+                self.suppressed_overflow_keys
+                if self.suppressed_overflow_keys is not None
+                else torch.zeros(
+                    (0, int(self.overflow_keys.shape[-1])),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+            ),
         }
 
     @classmethod
     def from_state_dict(cls, data: dict[str, Any]) -> LatticeMemoryState:
+        ovf_k = data["overflow_keys"]
+        sup_k = data.get("suppressed_overflow_keys")
+        if sup_k is None:
+            sup_k = torch.zeros(
+                (0, int(ovf_k.shape[-1])), device=ovf_k.device, dtype=torch.float32
+            )
         return cls(
             dense_values=data["dense_values"],
             dense_mass=data["dense_mass"],
@@ -2201,13 +2365,14 @@ class LatticeMemoryState:
             deep_mass=data["deep_mass"],
             deep_signatures=data["deep_signatures"],
             deep_conflict=data["deep_conflict"],
-            overflow_keys=data["overflow_keys"],
+            overflow_keys=ovf_k,
             overflow_values=data["overflow_values"],
             overflow_omegas=data["overflow_omegas"],
             overflow_count=int(data["overflow_count"]),
             overflow_ptr=int(data["overflow_ptr"]),
             collision_evictions=int(data.get("collision_evictions", 0)),
             has_writes=bool(data["has_writes"]),
+            suppressed_overflow_keys=sup_k,
         )
 
 
@@ -2347,7 +2512,11 @@ class DifferentiableLatticeMemory(nn.Module):
         self._kv_log_omegas: list[torch.Tensor] = []
         self._kv_log_source_ids: list[str] = []
         self._kv_log_steps: list[int] = []
+        self._kv_log_in_main: list[bool] = []
+        self._kv_log_prior_main_om: list[float] = []
         self._kv_log_count: int = 0
+        self._kv_log_complete: bool = True
+        self._kv_log_keys_norm_cache: torch.Tensor | None = None
         self.geometry_fingerprint: str = ""
 
         if device is not None:
@@ -2462,19 +2631,227 @@ class DifferentiableLatticeMemory(nn.Module):
     def has_kv_log(self) -> bool:
         return self._kv_log_count > 0
 
-    def append_kv_log(
+    @property
+    def has_complete_kv_log(self) -> bool:
+        return bool(self._kv_log_complete and self._kv_log_count > 0)
+
+    def _get_kv_log_keys_norm(self, *, device: torch.device | str | None = None) -> torch.Tensor | None:
+        """Return cached unit-L2 normalized fp32 keys `(N_log, key_dim)` for fast exact matching."""
+        if self._kv_log_count == 0 or not self._kv_log_keys:
+            return None
+        if self._kv_log_keys_norm_cache is None:
+            k_cat = (
+                self._kv_log_keys[0]
+                if len(self._kv_log_keys) == 1
+                else torch.cat(self._kv_log_keys, dim=0)
+            )
+            self._kv_log_keys_norm_cache = F.normalize(
+                k_cat.to(device="cpu", dtype=torch.float32), dim=-1, eps=1e-8
+            )
+        if device is None:
+            return self._kv_log_keys_norm_cache
+        return self._kv_log_keys_norm_cache.to(device=device)
+
+    def _purge_overflow_keys(
+        self,
+        state: LatticeMemoryState,
+        keys: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> int:
+        """Remove any overflow entries in `state` matching `keys` (`cos >= cos_threshold`)."""
+        return state.purge_overflow_keys(keys, cos_threshold=cos_threshold)
+
+    def _upsert_overflow_entries(
+        self,
+        state: LatticeMemoryState,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        omegas: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> int:
+        """Update matching overflow entries in-place or append genuinely new outliers."""
+        return state.upsert_overflow(keys, values, omegas, cos_threshold=cos_threshold)
+
+    def _layer_suppression_keys(self, *, device: torch.device) -> torch.Tensor | None:
+        """Collect all normalized keys owned/written/suppressed by this layer."""
+        parts: list[torch.Tensor] = []
+        if self._main_state is not None:
+            if self._main_state.overflow_count > 0:
+                parts.append(
+                    self._main_state.overflow_keys[: self._main_state.overflow_count].to(
+                        device=device, dtype=torch.float32
+                    )
+                )
+            if (
+                self._main_state.suppressed_overflow_keys is not None
+                and self._main_state.suppressed_overflow_keys.numel() > 0
+            ):
+                parts.append(
+                    self._main_state.suppressed_overflow_keys.to(device=device, dtype=torch.float32)
+                )
+        if self._delta_state is not None and self._delta_state.has_writes:
+            if self._delta_state.overflow_count > 0:
+                parts.append(
+                    self._delta_state.overflow_keys[: self._delta_state.overflow_count].to(
+                        device=device, dtype=torch.float32
+                    )
+                )
+            if (
+                self._delta_state.suppressed_overflow_keys is not None
+                and self._delta_state.suppressed_overflow_keys.numel() > 0
+            ):
+                parts.append(
+                    self._delta_state.suppressed_overflow_keys.to(device=device, dtype=torch.float32)
+                )
+        kv_k = self._get_kv_log_keys_norm(device=device)
+        if kv_k is not None and kv_k.numel() > 0:
+            parts.append(kv_k)
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        return torch.cat(parts, dim=0)
+
+    def _lookup_prior_kv_omegas(
+        self,
+        keys: torch.Tensor,
+        *,
+        cos_threshold: float = 0.98,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Find existing KV-log entries matching `keys` (`cos >= cos_threshold`).
+
+        Returns `(prior_total_om, prior_main_om, prior_delta_om, matched_log_indices)` on `keys.device`.
+        """
+        n_in = int(keys.shape[0])
+        dev = keys.device
+        zero = torch.zeros((n_in,), device=dev, dtype=torch.float32)
+        if n_in == 0 or self._kv_log_count == 0 or not self._kv_log_keys:
+            return zero, zero.clone(), zero.clone(), []
+
+        ex_norm = self._get_kv_log_keys_norm(device="cpu")
+        if ex_norm is None or ex_norm.shape[0] == 0:
+            return zero, zero.clone(), zero.clone(), []
+        n_ex = ex_norm.shape[0]
+        k_in_cpu = F.normalize(keys.detach().to(device="cpu", dtype=torch.float32), dim=-1, eps=1e-8)
+        ex_om = (
+            self._kv_log_omegas[0]
+            if len(self._kv_log_omegas) == 1
+            else torch.cat(self._kv_log_omegas, dim=0)
+        )
+        # Ensure parallel metadata lengths stay aligned.
+        if len(self._kv_log_in_main) != n_ex:
+            self._kv_log_in_main = [True] * n_ex
+        if len(self._kv_log_prior_main_om) != n_ex:
+            self._kv_log_prior_main_om = [0.0] * n_ex
+
+        in_main_t = torch.tensor(self._kv_log_in_main, dtype=torch.bool)
+        prior_m_t = torch.tensor(self._kv_log_prior_main_om, dtype=torch.float32)
+        main_contrib = torch.where(in_main_t, ex_om, prior_m_t)
+        delta_contrib = torch.where(in_main_t, torch.zeros_like(ex_om), ex_om)
+
+        thr = float(cos_threshold)
+        prior_main = torch.zeros((n_in,), dtype=torch.float32)
+        prior_delta = torch.zeros((n_in,), dtype=torch.float32)
+        matched_mask = torch.zeros((n_ex,), dtype=torch.bool)
+
+        for s in range(0, n_in, 1024):
+            e = min(n_in, s + 1024)
+            sims = k_in_cpu[s:e] @ ex_norm.transpose(0, 1)  # (chunk, n_ex)
+            hit = sims >= thr
+            if bool(hit.any().item()):
+                hit_f = hit.to(torch.float32)
+                prior_main[s:e] = hit_f @ main_contrib
+                prior_delta[s:e] = hit_f @ delta_contrib
+                matched_mask |= hit.any(dim=0)
+
+        matched_indices = matched_mask.nonzero(as_tuple=False).squeeze(-1).tolist()
+        prior_total = prior_main + prior_delta
+        return (
+            prior_total.to(device=dev),
+            prior_main.to(device=dev),
+            prior_delta.to(device=dev),
+            matched_indices,
+        )
+
+    def _upsert_kv_log(
         self,
         keys: torch.Tensor,
         values: torch.Tensor,
         omegas: torch.Tensor,
         *,
+        in_main: bool = False,
         source_ids: list[str] | None = None,
         steps: list[int] | None = None,
-    ) -> None:
-        """Append raw `(keys, values, omegas)` into the compact lossless CPU replay log."""
+        cos_threshold: float = 0.98,
+        deduplicate_existing: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Upsert `(keys, values, omegas)` into the lossless CPU replay log, replacing stale matches.
+
+        Returns `(prior_total_om, prior_main_om, prior_delta_om)` on `keys.device` for anchor release.
+        """
         n = int(keys.shape[0])
+        dev = keys.device
+        zero = torch.zeros((n,), device=dev, dtype=torch.float32)
         if n == 0:
-            return
+            return zero, zero.clone(), zero.clone()
+
+        if deduplicate_existing and self._kv_log_count > 0:
+            prior_total, prior_main, prior_delta, matched_idx = self._lookup_prior_kv_omegas(
+                keys, cos_threshold=cos_threshold
+            )
+            if matched_idx:
+                n_ex = self._kv_log_count
+                keep = torch.ones((n_ex,), dtype=torch.bool)
+                keep[matched_idx] = False
+                k_all = (
+                    self._kv_log_keys[0]
+                    if len(self._kv_log_keys) == 1
+                    else torch.cat(self._kv_log_keys, dim=0)
+                )
+                v_all = (
+                    self._kv_log_values[0]
+                    if len(self._kv_log_values) == 1
+                    else torch.cat(self._kv_log_values, dim=0)
+                )
+                o_all = (
+                    self._kv_log_omegas[0]
+                    if len(self._kv_log_omegas) == 1
+                    else torch.cat(self._kv_log_omegas, dim=0)
+                )
+                keep_list = keep.tolist()
+                if bool(keep.any().item()):
+                    self._kv_log_keys = [k_all[keep].clone()]
+                    self._kv_log_values = [v_all[keep].clone()]
+                    self._kv_log_omegas = [o_all[keep].clone()]
+                    self._kv_log_source_ids = [
+                        s for s, flag in zip(self._kv_log_source_ids, keep_list, strict=True) if flag
+                    ]
+                    self._kv_log_steps = [
+                        s for s, flag in zip(self._kv_log_steps, keep_list, strict=True) if flag
+                    ]
+                    self._kv_log_in_main = [
+                        f for f, flag in zip(self._kv_log_in_main, keep_list, strict=True) if flag
+                    ]
+                    self._kv_log_prior_main_om = [
+                        p
+                        for p, flag in zip(self._kv_log_prior_main_om, keep_list, strict=True)
+                        if flag
+                    ]
+                    self._kv_log_count = int(keep.sum().item())
+                else:
+                    self._kv_log_keys.clear()
+                    self._kv_log_values.clear()
+                    self._kv_log_omegas.clear()
+                    self._kv_log_source_ids.clear()
+                    self._kv_log_steps.clear()
+                    self._kv_log_in_main.clear()
+                    self._kv_log_prior_main_om.clear()
+                    self._kv_log_count = 0
+        else:
+            prior_total, prior_main, prior_delta = zero, zero.clone(), zero.clone()
+
         self._kv_log_keys.append(keys.detach().to(device="cpu", dtype=torch.float16).clone())
         self._kv_log_values.append(values.detach().to(device="cpu", dtype=torch.float16).clone())
         self._kv_log_omegas.append(omegas.detach().to(device="cpu", dtype=torch.float32).clone())
@@ -2486,7 +2863,61 @@ class DifferentiableLatticeMemory(nn.Module):
             self._kv_log_steps.extend(int(s) for s in steps)
         else:
             self._kv_log_steps.extend([-1] * n)
+        self._kv_log_in_main.extend([bool(in_main)] * n)
+        if in_main:
+            self._kv_log_prior_main_om.extend([0.0] * n)
+        else:
+            self._kv_log_prior_main_om.extend(prior_main.detach().cpu().tolist())
         self._kv_log_count += n
+        self._kv_log_keys_norm_cache = None
+        return prior_total, prior_main, prior_delta
+
+    def _mark_kv_log_compacted(self) -> None:
+        """Mark all entries in `_kv_log` as committed into `main_state`."""
+        self._kv_log_in_main = [True] * self._kv_log_count
+        self._kv_log_prior_main_om = [0.0] * self._kv_log_count
+
+    def _decay_main_kv_log_omegas(self, factor: float) -> None:
+        """Scale tracked main-state omegas by `factor` to stay aligned with `main_state.decay_mass_`."""
+        f = float(factor)
+        if f == 1.0 or self._kv_log_count == 0 or not self._kv_log_omegas:
+            return
+        o_all = (
+            self._kv_log_omegas[0]
+            if len(self._kv_log_omegas) == 1
+            else torch.cat(self._kv_log_omegas, dim=0)
+        )
+        n_ex = o_all.shape[0]
+        if len(self._kv_log_in_main) != n_ex:
+            self._kv_log_in_main = [True] * n_ex
+        if len(self._kv_log_prior_main_om) != n_ex:
+            self._kv_log_prior_main_om = [0.0] * n_ex
+        in_main_t = torch.tensor(self._kv_log_in_main, dtype=torch.bool)
+        o_all = torch.where(in_main_t, o_all * f, o_all)
+        self._kv_log_omegas = [o_all]
+        self._kv_log_prior_main_om = [p * f for p in self._kv_log_prior_main_om]
+
+    def append_kv_log(
+        self,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        omegas: torch.Tensor,
+        *,
+        source_ids: list[str] | None = None,
+        steps: list[int] | None = None,
+        in_main: bool = True,
+        deduplicate: bool = True,
+    ) -> None:
+        """Append/upsert raw `(keys, values, omegas)` into the compact lossless CPU replay log."""
+        self._upsert_kv_log(
+            keys,
+            values,
+            omegas,
+            in_main=in_main,
+            source_ids=source_ids,
+            steps=steps,
+            deduplicate_existing=deduplicate,
+        )
 
     def get_kv_log(
         self,
@@ -2522,7 +2953,14 @@ class DifferentiableLatticeMemory(nn.Module):
         self._kv_log_omegas.clear()
         self._kv_log_source_ids.clear()
         self._kv_log_steps.clear()
+        self._kv_log_in_main.clear()
+        self._kv_log_prior_main_om.clear()
         self._kv_log_count = 0
+        self._kv_log_keys_norm_cache = None
+        if (self._main_state is not None and self._main_state.has_writes) or (
+            self._delta_state is not None and self._delta_state.has_writes
+        ):
+            self._kv_log_complete = False
 
     def clone_lattice(self, *, share_router: bool = True) -> DifferentiableLatticeMemory:
         """Return a copy of this lattice with independent mutable main/delta states."""
@@ -2553,7 +2991,11 @@ class DifferentiableLatticeMemory(nn.Module):
         cloned._kv_log_omegas = [t.clone() for t in self._kv_log_omegas]
         cloned._kv_log_source_ids = list(self._kv_log_source_ids)
         cloned._kv_log_steps = list(self._kv_log_steps)
+        cloned._kv_log_in_main = list(self._kv_log_in_main)
+        cloned._kv_log_prior_main_om = list(self._kv_log_prior_main_om)
         cloned._kv_log_count = self._kv_log_count
+        cloned._kv_log_complete = self._kv_log_complete
+        cloned._kv_log_keys_norm_cache = None
         return cloned
 
     @torch.no_grad()
@@ -2810,8 +3252,13 @@ class DifferentiableLatticeMemory(nn.Module):
         states_with_weights: list[tuple[LatticeMemoryState, float]],
         keys_flat: torch.Tensor,
         active_mask: torch.Tensor | None = None,
+        state_suppression_keys: list[torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Query exact overflow caches across `(state, weight)` pairs, prioritizing later layers on ties.
+        """Query strict exact overflow caches across `(state, weight)` pairs with layer suppression.
+
+        - Strict linear cosine ramp `0.98 -> 0.995` (`0.0` below `0.98`) eliminates false neighbor hits.
+        - Later layers (both positive session updates and negative unlearning layers) suppress
+          stale overflow entries in earlier read-only layers without mutating them.
 
         Returns `(matched_vals, gate, matched_keys)` of shapes `(N, D_payload)`, `(N, 1)`, `(N, key_dim)`.
         """
@@ -2821,42 +3268,94 @@ class DifferentiableLatticeMemory(nn.Module):
         zero_vals = torch.zeros((n_q, d_payload), device=dev, dtype=torch.float32)
         zero_gate = torch.zeros((n_q, 1), device=dev, dtype=torch.float32)
         zero_keys = torch.zeros((n_q, self.config.key_dim), device=dev, dtype=torch.float32)
-
-        k_parts: list[torch.Tensor] = []
-        v_parts: list[torch.Tensor] = []
-        # Reverse order so later / session-delta overflow entries shadow stale base entries on tie.
-        for st, w_i in reversed(states_with_weights):
-            if w_i > 0.0 and st.overflow_count > 0:
-                c = st.overflow_count
-                k_parts.append(st.overflow_keys[:c])
-                v_parts.append(st.overflow_values[:c].to(torch.float32) * w_i)
-        if not k_parts:
+        if n_q == 0 or not states_with_weights:
             return zero_vals, zero_gate, zero_keys
 
-        ovf_k = torch.cat(k_parts, dim=0)  # (M, key_dim)
-        ovf_v = torch.cat(v_parts, dim=0)  # (M, D_payload)
-        q_norm = F.normalize(keys_flat.to(torch.float32), dim=-1, eps=1e-8)
+        if not any(w_i > 0.0 and st.overflow_count > 0 for st, w_i in states_with_weights):
+            return zero_vals, zero_gate, zero_keys
 
-        sims = q_norm @ ovf_k.transpose(0, 1)  # (N, M)
-        max_sim, best_idx = sims.max(dim=-1)  # (N,)
-        low = max(0.0, self.config.overflow_match_cos - 0.10)
-        high = max(low + 1e-4, self.config.overflow_match_cos)
-        gate = ((max_sim - low) / (high - low)).clamp(0.0, 1.0)
+        q_norm = F.normalize(keys_flat.to(torch.float32), dim=-1, eps=1e-8)
+        high = min(0.9999, max(0.985, float(self.config.overflow_match_cos)))
+        low = max(0.98, high - 0.015)
+        suppress_cos = 0.98
+
+        suppressed = torch.zeros(n_q, device=dev, dtype=torch.bool)
+        matched_any = torch.zeros(n_q, device=dev, dtype=torch.bool)
+        best_gate = torch.zeros(n_q, device=dev, dtype=torch.float32)
+        best_vals = torch.zeros((n_q, d_payload), device=dev, dtype=torch.float32)
+        best_keys = torch.zeros((n_q, self.config.key_dim), device=dev, dtype=torch.float32)
+
+        def _match_keys_mask(k_mat: torch.Tensor | None) -> torch.Tensor | None:
+            if k_mat is None or k_mat.numel() == 0:
+                return None
+            k_m = k_mat.to(device=dev, dtype=torch.float32)
+            m_rows = k_m.shape[0]
+            if m_rows <= 2048:
+                return (q_norm @ k_m.transpose(0, 1)).amax(dim=-1) >= suppress_cos
+            hit = torch.zeros(n_q, device=dev, dtype=torch.bool)
+            for s in range(0, m_rows, 2048):
+                hit |= (q_norm @ k_m[s : s + 2048].transpose(0, 1)).amax(dim=-1) >= suppress_cos
+            return hit
+
+        n_st = len(states_with_weights)
+        for idx in range(n_st - 1, -1, -1):
+            st, w_i = states_with_weights[idx]
+            extra_sup = (
+                state_suppression_keys[idx]
+                if (state_suppression_keys is not None and idx < len(state_suppression_keys))
+                else None
+            )
+
+            if w_i > 0.0 and st.overflow_count > 0:
+                eligible = (~suppressed) & (~matched_any)
+                if bool(eligible.any().item()):
+                    c = st.overflow_count
+                    ovf_k = st.overflow_keys[:c].to(device=dev, dtype=torch.float32)
+                    ovf_v = st.overflow_values[:c].to(device=dev, dtype=torch.float32) * float(w_i)
+                    sims = q_norm @ ovf_k.transpose(0, 1)  # (N, c)
+                    max_sim, b_idx = sims.max(dim=-1)
+                    gate_i = ((max_sim - low) / max(high - low, 1e-4)).clamp(0.0, 1.0)
+                    take = eligible & (gate_i > 0.0)
+                    if bool(take.any().item()):
+                        t_idx = take.nonzero(as_tuple=False).squeeze(-1)
+                        b_sel = b_idx.index_select(0, t_idx)
+                        best_gate.index_copy_(0, t_idx, gate_i.index_select(0, t_idx))
+                        best_vals.index_copy_(0, t_idx, ovf_v.index_select(0, b_sel))
+                        best_keys.index_copy_(0, t_idx, ovf_k.index_select(0, b_sel))
+                        matched_any.index_fill_(0, t_idx, True)
+
+            # Apply suppression from this layer to all EARLIER states (idx' < idx).
+            if idx > 0 and w_i != 0.0:
+                if w_i < 0.0 and st.overflow_count > 0:
+                    m_ovf = _match_keys_mask(st.overflow_keys[: st.overflow_count])
+                    if m_ovf is not None:
+                        suppressed |= m_ovf
+                if st.suppressed_overflow_keys is not None and st.suppressed_overflow_keys.numel() > 0:
+                    m_sup = _match_keys_mask(st.suppressed_overflow_keys)
+                    if m_sup is not None:
+                        suppressed |= m_sup
+                if extra_sup is not None and extra_sup.numel() > 0:
+                    m_ext = _match_keys_mask(extra_sup)
+                    if m_ext is not None:
+                        suppressed |= m_ext
+
         if active_mask is not None:
-            gate = gate * active_mask.to(torch.float32)
-        matched_vals = ovf_v.index_select(0, best_idx)
-        matched_keys = ovf_k.index_select(0, best_idx)
-        return matched_vals, gate.unsqueeze(-1), matched_keys
+            best_gate = best_gate * active_mask.to(torch.float32)
+        return best_vals, best_gate.unsqueeze(-1), best_keys
 
     def _query_overflow_states(
         self,
         states_with_weights: list[tuple[LatticeMemoryState, float]],
         keys_flat: torch.Tensor,
         active_mask: torch.Tensor | None = None,
+        state_suppression_keys: list[torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Query exact overflow caches across a list of `(state, weight)` pairs."""
         matched_vals, gate, _ = self._query_overflow_states_full(
-            states_with_weights, keys_flat, active_mask=active_mask
+            states_with_weights,
+            keys_flat,
+            active_mask=active_mask,
+            state_suppression_keys=state_suppression_keys,
         )
         return matched_vals, gate
 
@@ -2923,6 +3422,7 @@ class DifferentiableLatticeMemory(nn.Module):
         iterative_deepening: bool = False,
         uncertainty: torch.Tensor | None = None,
         stochastic: bool = False,
+        state_suppression_keys: list[torch.Tensor | None] | None = None,
     ) -> LatticeReadout:
         """Core uncollapsed readout operating over an arbitrary linear combination of states."""
         orig_batch = keys.shape[:-1]
@@ -3315,7 +3815,10 @@ class DifferentiableLatticeMemory(nn.Module):
         if use_overflow:
             ovf_mask = need_t2 if iterative_deepening else None
             ovf_vals, ovf_gate, ovf_keys = self._query_overflow_states_full(
-                states_with_weights, keys_flat, active_mask=ovf_mask
+                states_with_weights,
+                keys_flat,
+                active_mask=ovf_mask,
+                state_suppression_keys=state_suppression_keys,
             )
             reconstructed = (1.0 - ovf_gate) * reconstructed + ovf_gate * ovf_vals
             # Inject overflow hit directly into the finest tier's head-group slots (static shape!).
@@ -3529,7 +4032,7 @@ class DifferentiableLatticeMemory(nn.Module):
             # Per-key anti-collapse barrier matching `router.load_balance_loss`.
             p_sq_sum = sup_hpaths.p_coarse.pow(2).sum(dim=-1)
             c_norm = ((p_sq_sum - uniform) / max(1.0 - uniform, 1e-6)).clamp(0.0, 1.0)
-            ac_item = F.relu(1.0 - c_norm / 0.35).pow(2).mean(dim=(-2, -1))
+            ac_item = F.relu(1.0 - c_norm / 0.05).pow(2).mean(dim=(-2, -1))
             if b_sup == 1 and b_solve > 1:
                 anti_collapse = 0.20 * (ac_item * w_col).sum() / w_sum
             else:
@@ -4211,10 +4714,165 @@ class DifferentiableLatticeMemory(nn.Module):
         if self.config.overflow_capacity > 0:
             ovf_mask = rel_res > self.config.overflow_threshold
             if ovf_mask.any():
-                added = target_state.add_overflow(
-                    keys_f[ovf_mask], gt_payload[ovf_mask], om_f[ovf_mask]
+                added = target_state.upsert_overflow(
+                    keys_f[ovf_mask], gt_payload[ovf_mask], om_f[ovf_mask], cos_threshold=0.98
                 )
         return added, mean_res
+
+    @staticmethod
+    def _deduplicate_kv_batch(
+        keys: torch.Tensor,
+        vals: torch.Tensor,
+        omegas: torch.Tensor,
+        *,
+        source_ids: list[str] | None = None,
+        steps: list[int] | None = None,
+        cos_threshold: float = 0.98,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[str] | None, list[int] | None]:
+        """Keep only the LAST occurrence of any duplicate key (`cos >= cos_threshold`) in a batch."""
+        n = int(keys.shape[0])
+        if n <= 1:
+            return keys, vals, omegas, source_ids, steps
+        k_norm = F.normalize(keys.to(torch.float32), dim=-1, eps=1e-8)
+        thr = float(cos_threshold)
+        if n <= 2048:
+            sims = k_norm @ k_norm.transpose(0, 1)
+            superseded = torch.triu(sims >= thr, diagonal=1).any(dim=1)
+        else:
+            superseded = torch.zeros((n,), device=keys.device, dtype=torch.bool)
+            for s in range(0, n, 1024):
+                e = min(n, s + 1024)
+                if e >= n:
+                    break
+                sims_tail = k_norm[s:e] @ k_norm[s:].transpose(0, 1)
+                # Mask out self and earlier indices within the block.
+                row_idx = torch.arange(e - s, device=keys.device).unsqueeze(1)
+                col_idx = torch.arange(n - s, device=keys.device).unsqueeze(0)
+                superseded[s:e] = ((sims_tail >= thr) & (col_idx > row_idx)).any(dim=1)
+        if not bool(superseded.any().item()):
+            return keys, vals, omegas, source_ids, steps
+        keep = ~superseded
+        keep_list = keep.detach().cpu().tolist()
+        new_sids = (
+            [sid for sid, flag in zip(source_ids, keep_list, strict=True) if flag]
+            if (source_ids is not None and len(source_ids) == n)
+            else source_ids
+        )
+        new_steps = (
+            [st for st, flag in zip(steps, keep_list, strict=True) if flag]
+            if (steps is not None and len(steps) == n)
+            else steps
+        )
+        return keys[keep], vals[keep], omegas[keep], new_sids, new_steps
+
+    @torch.no_grad()
+    def _release_prior_key_mass_from_state(
+        self,
+        state: LatticeMemoryState,
+        keys_f: torch.Tensor,
+        prior_om: torch.Tensor,
+        *,
+        h_paths: HierarchicalPaths | None = None,
+    ) -> None:
+        """Subtract prior mass & signature contributions for replaced keys from `state` (clamped >= 0)."""
+        active = prior_om > 1e-8
+        if not bool(active.any().item()) or not state.has_writes:
+            return
+        act_idx = active.nonzero(as_tuple=False).squeeze(-1)
+        k_act = keys_f.index_select(0, act_idx)
+        om_act = prior_om.index_select(0, act_idx)
+        n_a = int(k_act.shape[0])
+        n_h = self.config.num_heads
+        d_sig = self.config.signature_dim
+        if h_paths is None:
+            max_stage = (
+                3
+                if any(d > 16 for d in self.config.dyadic_depths)
+                else (2 if any(d > 4 for d in self.config.dyadic_depths) else 1)
+            )
+            hp = self.router.sample_hierarchical_paths(
+                k_act, stochastic=False, max_stage=max_stage
+            )
+        else:
+            hp = HierarchicalPaths(
+                p_coarse=h_paths.p_coarse.index_select(0, act_idx),
+                p_mid=h_paths.p_mid.index_select(0, act_idx) if h_paths.p_mid is not None else None,
+                p_deep=(
+                    h_paths.p_deep.index_select(0, act_idx) if h_paths.p_deep is not None else None
+                ),
+                path_weights=h_paths.path_weights.index_select(0, act_idx),
+            )
+        pw = hp.path_weights
+        sigs = self.compute_signature(k_act)  # (Na, d_sig)
+        om_4d = om_act.view(n_a, 1, 1, 1)
+
+        for d_idx, d in enumerate(self.config.dyadic_depths):
+            verts, bary_w = kuhn_barycentric_triangulate(hp.for_depth(d), d)
+            comb_w = (pw.unsqueeze(-1) * bary_w).to(torch.float32)  # (Na, H, P, V)
+            mw = om_4d * comb_w
+            if d <= self.config.dense_max_depth:
+                offset, _ = self._dense_layout[d]
+                ranks = (
+                    combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table)
+                    + offset
+                )
+                for h in range(n_h):
+                    idx_h = ranks[:, h].reshape(-1)
+                    mw_h = mw[:, h].reshape(-1)
+                    sub_m = torch.zeros_like(state.dense_mass[h])
+                    sub_m.index_add_(0, idx_h, mw_h)
+                    old_m = state.dense_mass[h].clamp_min(0.0)
+                    eff_sub = torch.minimum(sub_m, old_m)
+                    state.dense_mass[h] = (old_m - eff_sub).clamp_min(0.0)
+                    sig_rep = (
+                        sigs.unsqueeze(1)
+                        .unsqueeze(1)
+                        .expand(n_a, verts.shape[2], verts.shape[3], d_sig)
+                        .reshape(-1, d_sig)
+                    )
+                    sub_sig = torch.zeros_like(state.dense_signatures[h])
+                    sub_sig.index_add_(0, idx_h, sig_rep * mw_h.unsqueeze(-1))
+                    scale_sig = torch.where(
+                        sub_m > 1e-8, eff_sub / sub_m.clamp_min(1e-8), torch.zeros_like(sub_m)
+                    )
+                    state.dense_signatures[h] = (
+                        state.dense_signatures[h] - sub_sig * scale_sig.unsqueeze(-1)
+                    )
+            else:
+                packed = pack_lattice_coords(verts, d_idx)
+                for h in range(n_h):
+                    p_flat = packed[:, h].reshape(-1)
+                    mw_flat = mw[:, h].reshape(-1)
+                    nz = mw_flat > 0.0
+                    if not bool(nz.any().item()):
+                        continue
+                    p_nz = p_flat[nz]
+                    mw_nz = mw_flat[nz]
+                    h_t = torch.full_like(p_nz, h, dtype=torch.long)
+                    slots, found = state.lookup_deep(p_nz, h_t, self.config.max_probe_steps)
+                    if not bool(found.any().item()):
+                        continue
+                    f_slots = slots[found]
+                    f_mw = mw_nz[found]
+                    sig_rep = (
+                        sigs.unsqueeze(1)
+                        .unsqueeze(1)
+                        .expand(n_a, verts.shape[2], verts.shape[3], d_sig)
+                        .reshape(-1, d_sig)[nz][found]
+                    )
+                    sub_m = torch.zeros_like(state.deep_mass[h])
+                    sub_m.index_add_(0, f_slots, f_mw)
+                    old_m = state.deep_mass[h].clamp_min(0.0)
+                    eff_sub = torch.minimum(sub_m, old_m)
+                    state.deep_mass[h] = (old_m - eff_sub).clamp_min(0.0)
+                    sub_sig = torch.zeros_like(state.deep_signatures[h])
+                    sub_sig.index_add_(0, f_slots, sig_rep * f_mw.unsqueeze(-1))
+                    scale_sig = torch.where(
+                        sub_m > 1e-8, eff_sub / sub_m.clamp_min(1e-8), torch.zeros_like(sub_m)
+                    )
+                    state.deep_signatures[h] = (
+                        state.deep_signatures[h] - sub_sig * scale_sig.unsqueeze(-1)
+                    )
 
     @torch.no_grad()
     def write_delta(
@@ -4230,31 +4888,46 @@ class DifferentiableLatticeMemory(nn.Module):
         source_ids: list[str] | None = None,
         steps: list[int] | None = None,
     ) -> dict[str, float]:
-        """Precision-weighted diagonal RLS/Kalman online write into `delta_state`.
+        """Precision-weighted RLS/PCG online write into `delta_state` with keyed overflow hygiene.
 
-        - Anchors every touched vertex with `alpha_d + existing_mass[node]` so fresh deep
-          nodes reach near-full amplitude on the very first write while populated shallow
-          nodes protect previously stored facts.
-        - When `base_layer` is supplied, computes the exact residual `values - base_pred(keys)`
-          so a layered session delta cleanly overwrites or restates base facts without drift.
-        - Records every write into the unbounded compact KV replay log and automatically
-          triggers precision-anchored `compact_delta()` once pending writes reach
-          `config.auto_compact_threshold`.
+        - For `n_items == 1`: exact rank-1 Sherman-Morrison diagonal-precision Kalman update.
+        - For `n_items > 1`: exact per-head matrix-free Jacobi-PCG into `delta_state` so batched
+          writes fit accurately in the lattice instead of spilling into overflow.
+        - Releases prior anchor/delta mass on repeated/replaced keys (`cos >= 0.98`) so updating
+          a heavily restated fact replaces cleanly instead of averaging with stale writes.
+        - Purges stale overflow entries on every write (and records suppressed keys on layered
+          deltas so read-only base layers are masked cleanly without mutation).
         """
         dev = self.main_state.device
         keys_flat = keys.reshape(-1, self.config.key_dim).to(device=dev, dtype=torch.float32)
         vals_flat = values.reshape(-1, self.config.shared_payload_dim).to(
             device=dev, dtype=torch.float32
         )
-        n_items = keys_flat.shape[0]
-        if n_items == 0:
+        orig_n_items = int(keys_flat.shape[0])
+        if orig_n_items == 0:
             return {"num_written": 0.0, "mean_residual": 0.0, "overflow_added": 0.0}
 
         if omegas is None:
-            om = torch.ones(n_items, device=dev, dtype=torch.float32)
+            om = torch.ones(orig_n_items, device=dev, dtype=torch.float32)
         else:
             om = omegas.reshape(-1).to(device=dev, dtype=torch.float32).clamp_min(1e-6)
         lr_scale = 1.0 if lr is None else max(0.0, min(1.0, float(lr)))
+
+        # If weights already exist without any KV log, this bank's log is incomplete!
+        if (self.main_state.has_writes or self.delta_state.has_writes) and self._kv_log_count == 0:
+            self._kv_log_complete = False
+
+        # Deduplicate duplicate keys within a single batch (keeping the latest write).
+        keys_flat, vals_flat, om, source_ids, steps = self._deduplicate_kv_batch(
+            keys_flat, vals_flat, om, source_ids=source_ids, steps=steps, cos_threshold=0.98
+        )
+        n_items = int(keys_flat.shape[0])
+
+        # Keyed overflow hygiene: purge stale entries on every write; record suppressed keys for layers.
+        self._purge_overflow_keys(self.delta_state, keys_flat, cos_threshold=0.98)
+        if base_layer is None:
+            self._purge_overflow_keys(self.main_state, keys_flat, cos_threshold=0.98)
+        self.delta_state.record_suppressed_overflow_keys(keys_flat, cos_threshold=0.98)
 
         v_int = self._project_down(vals_flat).to(torch.float32)  # (N, m)
         sigs = self.compute_signature(keys_flat)  # (N, d_sig)
@@ -4268,7 +4941,9 @@ class DifferentiableLatticeMemory(nn.Module):
         )
         path_weights = h_paths.path_weights
 
-        # Current prediction before write (including optional read-only `base_layer`).
+        # Current raw table prediction BEFORE write (and BEFORE releasing prior delta mass!).
+        # Note: Do NOT blend stale base_layer overflow here, because this delta suppresses
+        # base_layer overflow for `keys_flat` on read — keeping write/compact/read 100% consistent!
         base_states: list[tuple[LatticeMemoryState, float]] = (
             self._states_from_layer(base_layer) if base_layer is not None else []
         )
@@ -4277,15 +4952,6 @@ class DifferentiableLatticeMemory(nn.Module):
             base_pred_before = self._raw_per_head_readout_on_states(
                 base_states, keys_flat, stochastic=False
             )
-            # Account for exact overflow hits in base_layer if present.
-            if any(w_i > 0.0 and st.overflow_count > 0 for st, w_i in base_states):
-                b_ovf_v, b_ovf_g = self._query_overflow_states(base_states, keys_flat)
-                if bool((b_ovf_g > 0.0).any().item()):
-                    b_ovf_int = self._project_down(b_ovf_v).to(torch.float32).unsqueeze(1)
-                    base_pred_before = (
-                        (1.0 - b_ovf_g.unsqueeze(1)) * base_pred_before
-                        + b_ovf_g.unsqueeze(1) * b_ovf_int
-                    )
             pred_before = base_pred_before + self_pred_before
             base_pred_payload = self._project_up(base_pred_before.mean(dim=1)).to(torch.float32)
             target_for_delta_buf = vals_flat - base_pred_payload
@@ -4296,178 +4962,370 @@ class DifferentiableLatticeMemory(nn.Module):
         err_h = v_int.unsqueeze(1) - pred_before  # (N, H, m)
         err_sq = err_h.pow(2).sum(dim=-1)  # (N, H)
 
+        # Look up & upsert KV log to obtain exact prior mass for replaced/restated keys.
+        if record_for_compaction:
+            _, prior_main_om, prior_delta_om = self._upsert_kv_log(
+                keys_flat,
+                vals_flat,
+                om,
+                in_main=False,
+                source_ids=source_ids,
+                steps=steps,
+                cos_threshold=0.98,
+                deduplicate_existing=True,
+            )
+        else:
+            _, prior_main_om, prior_delta_om, _ = self._lookup_prior_kv_omegas(
+                keys_flat, cos_threshold=0.98
+            )
+            self._kv_log_complete = False
+
+        # Release prior uncompacted delta mass so repeated writes to delta_state stay idempotent.
+        if bool((prior_delta_om > 1e-8).any().item()):
+            self._release_prior_key_mass_from_state(
+                self.delta_state, keys_flat, prior_delta_om, h_paths=h_paths
+            )
+
         n_h = self.config.num_heads
+        n_dense = self.config.num_dense_nodes
         m = self.config.effective_value_dim
         alphas = self.depth_alphas.to(device=dev, dtype=torch.float32)
+        has_prior_main = bool((prior_main_om > 1e-8).any().item())
 
-        # Exact diagonal-precision Kalman / Sherman-Morrison gain across all depths,
-        # accounting for multi-path vertex collisions so Z_j = W_j^T P^{-1} W_j is exact:
-        #   prec(d, x) = alpha_d + existing_mass(d, x)
-        #   W_{j, x} = sum_{p, v : node(p,v) == x} w(p, v)
-        #   Z_j = sum_{d, x} W_{j, x}^2 / prec(d, x) = sum_{d, p, v} w(p, v) * W_{j, node} / prec(d, node)
-        #   step_w(d, p, v) = lr_scale * (om_j * w(p, v) / prec(d, node)) / (1 + om_j * Z_j)
-        level_data: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        z_norm = torch.zeros((n_items, n_h), device=dev, dtype=torch.float32)
-        om_4d = om.view(n_items, 1, 1, 1)
-        for d_idx, d in enumerate(self.config.dyadic_depths):
-            verts, bary_w = kuhn_barycentric_triangulate(h_paths.for_depth(d), d)
-            comb_w = (path_weights.unsqueeze(-1) * bary_w).to(torch.float32)  # (N, H, P, V)
-            n_p_d, n_v_d = comb_w.shape[2], comb_w.shape[3]
-            if d <= self.config.dense_max_depth:
-                offset_d, _ = self._dense_layout[d]
-                node_ids = (
-                    combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table)
-                    + offset_d
-                ).reshape(n_items, n_h, n_p_d * n_v_d)
-            else:
-                node_ids = pack_lattice_coords(verts, d_idx).reshape(n_items, n_h, n_p_d * n_v_d)
-            comb_w_pv = comb_w.reshape(n_items, n_h, n_p_d * n_v_d)
-            same_node = (node_ids.unsqueeze(-1) == node_ids.unsqueeze(-2)).to(comb_w_pv.dtype)
-            agg_w_pv = (same_node * comb_w_pv.unsqueeze(-2)).sum(dim=-1)  # (N, H, PV)
-            agg_w_4d = agg_w_pv.view(n_items, n_h, n_p_d, n_v_d)
+        if n_items == 1:
+            # Exact rank-1 diagonal-precision Kalman / Sherman-Morrison update across all depths.
+            level_data: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            z_norm = torch.zeros((n_items, n_h), device=dev, dtype=torch.float32)
+            om_4d = om.view(n_items, 1, 1, 1)
+            pm_4d = prior_main_om.view(n_items, 1, 1, 1)
+            for d_idx, d in enumerate(self.config.dyadic_depths):
+                verts, bary_w = kuhn_barycentric_triangulate(h_paths.for_depth(d), d)
+                comb_w = (path_weights.unsqueeze(-1) * bary_w).to(torch.float32)  # (N, H, P, V)
+                n_p_d, n_v_d = comb_w.shape[2], comb_w.shape[3]
+                if d <= self.config.dense_max_depth:
+                    offset_d, _ = self._dense_layout[d]
+                    node_ids = (
+                        combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table)
+                        + offset_d
+                    ).reshape(n_items, n_h, n_p_d * n_v_d)
+                else:
+                    node_ids = pack_lattice_coords(verts, d_idx).reshape(
+                        n_items, n_h, n_p_d * n_v_d
+                    )
+                comb_w_pv = comb_w.reshape(n_items, n_h, n_p_d * n_v_d)
+                same_node = (node_ids.unsqueeze(-1) == node_ids.unsqueeze(-2)).to(comb_w_pv.dtype)
+                agg_w_pv = (same_node * comb_w_pv.unsqueeze(-2)).sum(dim=-1)  # (N, H, PV)
+                agg_w_4d = agg_w_pv.view(n_items, n_h, n_p_d, n_v_d)
 
-            _, exist_m, _, _ = self._gather_vertex_stats_on_state(self.main_state, verts, d)
-            exist_m = exist_m.clamp_min(0.0)
-            if self.delta_state.has_writes:
-                _, delta_m, _, _ = self._gather_vertex_stats_on_state(self.delta_state, verts, d)
-                exist_m = exist_m + delta_m.clamp_min(0.0)
-            if base_states:
-                base_m = torch.zeros_like(exist_m)
-                for st_b, w_b in base_states:
-                    if w_b > 0.0:
-                        _, mb_i, _, _ = self._gather_vertex_stats_on_state(st_b, verts, d)
-                        base_m = base_m + w_b * mb_i.clamp_min(0.0)
-                # Anchor strongly on other facts in `base_layer` while allowing clean
-                # override on this key's own private deep vertices.
-                exist_m = exist_m + (base_m - om_4d * agg_w_4d).clamp_min(0.0)
+                _, main_m, _, _ = self._gather_vertex_stats_on_state(self.main_state, verts, d)
+                main_m = main_m.clamp_min(0.0)
+                if has_prior_main:
+                    main_m = (main_m - pm_4d * agg_w_4d).clamp_min(0.0)
+                exist_m = main_m
+                if self.delta_state.has_writes:
+                    _, delta_m, _, _ = self._gather_vertex_stats_on_state(
+                        self.delta_state, verts, d
+                    )
+                    exist_m = exist_m + delta_m.clamp_min(0.0)
+                if base_states:
+                    base_m = torch.zeros_like(exist_m)
+                    for st_b, w_b in base_states:
+                        if w_b > 0.0:
+                            _, mb_i, _, _ = self._gather_vertex_stats_on_state(st_b, verts, d)
+                            base_m = base_m + w_b * mb_i.clamp_min(0.0)
+                    exist_m = exist_m + (base_m - om_4d * agg_w_4d).clamp_min(0.0)
 
-            prec_node = (alphas[d_idx] + exist_m).clamp_min(1e-8)
-            gain_node = comb_w / prec_node
-            level_data.append((d, verts, comb_w, gain_node))
-            z_norm = z_norm + (agg_w_4d * gain_node).sum(dim=(2, 3))
+                prec_node = (alphas[d_idx] + exist_m).clamp_min(1e-8)
+                gain_node = comb_w / prec_node
+                level_data.append((d, verts, comb_w, gain_node))
+                z_norm = z_norm + (agg_w_4d * gain_node).sum(dim=(2, 3))
 
-        kalman_denom = (1.0 + om.view(n_items, 1) * z_norm).clamp_min(1e-8)  # (N, H)
+            kalman_denom = (1.0 + om.view(n_items, 1) * z_norm).clamp_min(1e-8)  # (N, H)
 
-        # Scatter precision-weighted Kalman delta updates into delta_state.
-        for d_idx, (d, verts, comb_w, gain_node) in enumerate(level_data):
-            step_w = (
-                lr_scale
-                * om_4d
-                * gain_node
-                / kalman_denom.view(n_items, n_h, 1, 1)
-            )
-            mass_w = om_4d * comb_w
-
-            if d <= self.config.dense_max_depth:
-                offset, _ = self._dense_layout[d]
-                ranks = (
-                    combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table) + offset
+            for d_idx, (d, verts, comb_w, gain_node) in enumerate(level_data):
+                step_w = (
+                    lr_scale
+                    * om_4d
+                    * gain_node
+                    / kalman_denom.view(n_items, n_h, 1, 1)
                 )
-                for h in range(n_h):
-                    idx_h = ranks[:, h].reshape(-1)
-                    sw_h = step_w[:, h].reshape(-1)
-                    mw_h = mass_w[:, h].reshape(-1)
-                    # Damp simultaneous multi-item hits on the same node to prevent overshoot.
-                    hit_denom = torch.zeros(
-                        self.config.num_dense_nodes, device=dev, dtype=torch.float32
-                    )
-                    hit_denom.index_add_(0, idx_h, comb_w[:, h].reshape(-1))
-                    norm_scale = hit_denom[idx_h].clamp_min(1.0)
+                mass_w = om_4d * comb_w
 
-                    err_rep = (
-                        err_h[:, h]
-                        .unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3], m)
-                        .reshape(-1, m)
+                if d <= self.config.dense_max_depth:
+                    offset, _ = self._dense_layout[d]
+                    ranks = (
+                        combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table)
+                        + offset
                     )
-                    sig_rep = (
-                        sigs.unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3], self.config.signature_dim)
-                        .reshape(-1, self.config.signature_dim)
-                    )
-                    conf_rep = (
-                        err_sq[:, h]
-                        .unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3])
-                        .reshape(-1)
-                    )
+                    for h in range(n_h):
+                        idx_h = ranks[:, h].reshape(-1)
+                        sw_h = step_w[:, h].reshape(-1)
+                        mw_h = mass_w[:, h].reshape(-1)
+                        err_rep = (
+                            err_h[:, h]
+                            .unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(n_items, verts.shape[2], verts.shape[3], m)
+                            .reshape(-1, m)
+                        )
+                        sig_rep = (
+                            sigs.unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(
+                                n_items, verts.shape[2], verts.shape[3], self.config.signature_dim
+                            )
+                            .reshape(-1, self.config.signature_dim)
+                        )
+                        conf_rep = (
+                            err_sq[:, h]
+                            .unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(n_items, verts.shape[2], verts.shape[3])
+                            .reshape(-1)
+                        )
+                        dv = (err_rep * sw_h.unsqueeze(-1)).to(self.delta_state.dense_values.dtype)
+                        self.delta_state.dense_values[h].index_add_(0, idx_h, dv)
+                        self.delta_state.dense_mass[h].index_add_(0, idx_h, mw_h)
+                        self.delta_state.dense_signatures[h].index_add_(
+                            0, idx_h, sig_rep * mw_h.unsqueeze(-1)
+                        )
+                        self.delta_state.dense_conflict[h].index_add_(0, idx_h, conf_rep * mw_h)
+                else:
+                    packed = pack_lattice_coords(verts, d_idx)
+                    for h in range(n_h):
+                        p_flat = packed[:, h].reshape(-1)
+                        w_flat = comb_w[:, h].reshape(-1)
+                        nz = w_flat > 0.0
+                        if not bool(nz.any().item()):
+                            continue
+                        p_nz = p_flat[nz]
+                        uniq_p, inv_idx = torch.unique(p_nz, return_inverse=True)
+                        d_ids = torch.full(
+                            (uniq_p.shape[0],), d_idx, device=dev, dtype=torch.int16
+                        )
+                        uniq_slots = self.delta_state.allocate_deep_slots_head(
+                            h, uniq_p, d_ids, self.config.max_probe_steps
+                        )
+                        slots_nz = uniq_slots[inv_idx]
+                        sw_nz = step_w[:, h].reshape(-1)[nz]
+                        mw_nz = mass_w[:, h].reshape(-1)[nz]
+                        err_rep = (
+                            err_h[:, h]
+                            .unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(n_items, verts.shape[2], verts.shape[3], m)
+                            .reshape(-1, m)[nz]
+                        )
+                        sig_rep = (
+                            sigs.unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(
+                                n_items, verts.shape[2], verts.shape[3], self.config.signature_dim
+                            )
+                            .reshape(-1, self.config.signature_dim)[nz]
+                        )
+                        conf_rep = (
+                            err_sq[:, h]
+                            .unsqueeze(1)
+                            .unsqueeze(1)
+                            .expand(n_items, verts.shape[2], verts.shape[3])
+                            .reshape(-1)[nz]
+                        )
+                        dv = (err_rep * sw_nz.unsqueeze(-1)).to(self.delta_state.deep_values.dtype)
+                        self.delta_state.deep_values[h].index_add_(0, slots_nz, dv)
+                        self.delta_state.deep_mass[h].index_add_(0, slots_nz, mw_nz)
+                        self.delta_state.deep_signatures[h].index_add_(
+                            0, slots_nz, sig_rep * mw_nz.unsqueeze(-1)
+                        )
+                        self.delta_state.deep_conflict[h].index_add_(0, slots_nz, conf_rep * mw_nz)
+        else:
+            # Batched write (`n_items > 1`): exact precision-anchored per-head Jacobi-PCG directly
+            # into `delta_state` so multi-item batches fit accurately without spilling to overflow!
+            dense_alphas_base = torch.zeros(n_dense, device=dev, dtype=torch.float32)
+            for d in self.config.dense_depths:
+                offset, cnt = self._dense_layout[d]
+                dense_alphas_base[offset : offset + cnt] = alphas[self._depth_to_idx[d]]
 
-                    dv = (err_rep * (sw_h / norm_scale).unsqueeze(-1)).to(
+            batch_pcg_steps = max(8, min(int(self.config.pcg_steps), 12))
+            for h in range(n_h):
+                p1_h = h_paths.p_coarse[:, h, :, :]
+                p2_h = h_paths.p_mid[:, h, :, :] if h_paths.p_mid is not None else p1_h
+                p3_h = h_paths.p_deep[:, h, :, :] if h_paths.p_deep is not None else p2_h
+                pw_h = path_weights[:, h, :]
+
+                idx_parts: list[torch.Tensor] = []
+                w_parts: list[torch.Tensor] = []
+                deep_p_list: list[torch.Tensor] = []
+                deep_di_list: list[torch.Tensor] = []
+                deep_w_list: list[torch.Tensor] = []
+
+                for d_idx, d in enumerate(self.config.dyadic_depths):
+                    paths_d = p1_h if d <= 4 else (p2_h if d <= 16 else p3_h)
+                    verts, bary_w = kuhn_barycentric_triangulate(paths_d, d)
+                    comb_w = (pw_h.unsqueeze(-1) * bary_w).to(torch.float32).reshape(n_items, -1)
+                    if d <= self.config.dense_max_depth:
+                        offset, _ = self._dense_layout[d]
+                        ranks = (
+                            combinatorial_rank(verts, d, self.config.simplex_dim, self.binom_table)
+                            + offset
+                        ).reshape(n_items, -1)
+                        idx_parts.append(ranks)
+                        w_parts.append(comb_w)
+                    else:
+                        packed = pack_lattice_coords(verts, d_idx).reshape(n_items, -1)
+                        deep_p_list.append(packed)
+                        deep_di_list.append(torch.full_like(packed, d_idx, dtype=torch.int16))
+                        deep_w_list.append(comb_w)
+
+                uniq_p = torch.empty(0, dtype=torch.int64, device=dev)
+                uniq_slots = torch.empty(0, dtype=torch.long, device=dev)
+                deep_alphas = torch.empty(0, dtype=torch.float32, device=dev)
+                if deep_p_list:
+                    deep_packed_all = torch.cat(deep_p_list, dim=1)
+                    deep_didx_all = torch.cat(deep_di_list, dim=1)
+                    deep_w_all = torch.cat(deep_w_list, dim=1)
+                    flat_p = deep_packed_all.reshape(-1)
+                    flat_di = deep_didx_all.reshape(-1)
+                    flat_w = deep_w_all.reshape(-1)
+                    nz_mask = flat_w > 0.0
+                    if bool(nz_mask.any().item()):
+                        uniq_p, inv_nz = torch.unique(flat_p[nz_mask], return_inverse=True)
+                        uniq_didx = torch.zeros(uniq_p.shape[0], device=dev, dtype=torch.int16)
+                        uniq_didx.scatter_(0, inv_nz, flat_di[nz_mask])
+                        uniq_slots = self.delta_state.allocate_deep_slots_head(
+                            h, uniq_p, uniq_didx, self.config.max_probe_steps
+                        )
+                        full_local = torch.zeros_like(flat_p)
+                        full_local[nz_mask] = inv_nz + n_dense
+                        deep_local_idx = full_local.view_as(deep_packed_all)
+                        deep_alphas = alphas[uniq_didx.to(torch.long)]
+                        idx_parts.append(deep_local_idx)
+                        w_parts.append(deep_w_all)
+
+                all_idx = torch.cat(idx_parts, dim=1)
+                all_w = torch.cat(w_parts, dim=1)
+                num_local_nodes = n_dense + int(deep_alphas.shape[0])
+
+                mass_vec = sparse_matvec_WT(
+                    all_idx, all_w, om.unsqueeze(-1), num_local_nodes
+                ).squeeze(-1)
+                prior_main_vec = (
+                    sparse_matvec_WT(
+                        all_idx, all_w, prior_main_om.unsqueeze(-1), num_local_nodes
+                    ).squeeze(-1)
+                    if has_prior_main
+                    else None
+                )
+
+                dense_alphas_h = dense_alphas_base.clone()
+                deep_alphas_h = deep_alphas.clone()
+                h_t = (
+                    torch.full_like(uniq_p, h, dtype=torch.long) if uniq_p.numel() > 0 else None
+                )
+
+                if self.main_state.has_writes:
+                    if n_dense > 0:
+                        m_d = self.main_state.dense_mass[h].clamp_min(0.0)
+                        if prior_main_vec is not None:
+                            m_d = (m_d - prior_main_vec[:n_dense]).clamp_min(0.0)
+                        dense_alphas_h = dense_alphas_h + m_d
+                    if h_t is not None:
+                        anc_slots, anc_found = self.main_state.lookup_deep(
+                            uniq_p, h_t, self.config.max_probe_steps
+                        )
+                        m_dp = torch.where(
+                            anc_found,
+                            self.main_state.deep_mass[h, anc_slots].clamp_min(0.0),
+                            torch.zeros_like(deep_alphas_h),
+                        )
+                        if prior_main_vec is not None:
+                            m_dp = (m_dp - prior_main_vec[n_dense:]).clamp_min(0.0)
+                        deep_alphas_h = deep_alphas_h + m_dp
+
+                if self.delta_state.has_writes:
+                    if n_dense > 0:
+                        dense_alphas_h = dense_alphas_h + self.delta_state.dense_mass[h].clamp_min(
+                            0.0
+                        )
+                    if uniq_slots.numel() > 0:
+                        owned_d = self.delta_state.deep_packed_coords[h, uniq_slots] == uniq_p
+                        dm_dp = torch.where(
+                            owned_d,
+                            self.delta_state.deep_mass[h, uniq_slots].clamp_min(0.0),
+                            torch.zeros_like(deep_alphas_h),
+                        )
+                        deep_alphas_h = deep_alphas_h + dm_dp
+
+                if base_states:
+                    base_m_dense = torch.zeros(n_dense, device=dev, dtype=torch.float32)
+                    base_m_deep = torch.zeros_like(deep_alphas_h)
+                    for st_b, w_b in base_states:
+                        if w_b <= 0.0:
+                            continue
+                        if n_dense > 0:
+                            base_m_dense = base_m_dense + w_b * st_b.dense_mass[h].clamp_min(0.0)
+                        if h_t is not None:
+                            b_slots, b_found = st_b.lookup_deep(
+                                uniq_p, h_t, self.config.max_probe_steps
+                            )
+                            base_m_deep = base_m_deep + w_b * torch.where(
+                                b_found,
+                                st_b.deep_mass[h, b_slots].clamp_min(0.0),
+                                torch.zeros_like(base_m_deep),
+                            )
+                    if n_dense > 0:
+                        dense_alphas_h = dense_alphas_h + (
+                            base_m_dense - mass_vec[:n_dense]
+                        ).clamp_min(0.0)
+                    if deep_alphas_h.numel() > 0:
+                        deep_alphas_h = deep_alphas_h + (
+                            base_m_deep - mass_vec[n_dense:]
+                        ).clamp_min(0.0)
+
+                all_alphas = torch.cat([dense_alphas_h, deep_alphas_h], dim=0)
+                m_star = solve_pcg_fp32(
+                    all_idx,
+                    all_w,
+                    err_h[:, h, :],
+                    all_alphas,
+                    om,
+                    num_local_nodes,
+                    steps=batch_pcg_steps,
+                    tol=self.config.pcg_tol,
+                )
+                assert isinstance(m_star, torch.Tensor)
+                if lr_scale != 1.0:
+                    m_star = m_star * lr_scale
+
+                sig_vec = sparse_matvec_WT(
+                    all_idx, all_w, om.unsqueeze(-1) * sigs, num_local_nodes
+                )
+                conf_vec = sparse_matvec_WT(
+                    all_idx, all_w, (om * err_sq[:, h]).unsqueeze(-1), num_local_nodes
+                ).squeeze(-1)
+
+                if n_dense > 0:
+                    self.delta_state.dense_values[h] += m_star[:n_dense].to(
                         self.delta_state.dense_values.dtype
                     )
-                    self.delta_state.dense_values[h].index_add_(0, idx_h, dv)
-                    self.delta_state.dense_mass[h].index_add_(0, idx_h, mw_h)
-                    self.delta_state.dense_signatures[h].index_add_(
-                        0, idx_h, sig_rep * mw_h.unsqueeze(-1)
-                    )
-                    self.delta_state.dense_conflict[h].index_add_(0, idx_h, conf_rep * mw_h)
-            else:
-                packed = pack_lattice_coords(verts, d_idx)  # (N, H, P, V)
-                for h in range(n_h):
-                    p_flat = packed[:, h].reshape(-1)
-                    w_flat = comb_w[:, h].reshape(-1)
-                    # Only allocate coordinates with non-zero weight!
-                    nz = w_flat > 0.0
-                    if not nz.any():
-                        continue
-                    p_nz = p_flat[nz]
-                    uniq_p, inv_idx = torch.unique(p_nz, return_inverse=True)
-                    d_ids = torch.full(
-                        (uniq_p.shape[0],), d_idx, device=dev, dtype=torch.int16
-                    )
-                    uniq_slots = self.delta_state.allocate_deep_slots_head(
-                        h, uniq_p, d_ids, self.config.max_probe_steps
-                    )
-                    slots_nz = uniq_slots[inv_idx]
+                    self.delta_state.dense_mass[h] += mass_vec[:n_dense]
+                    self.delta_state.dense_signatures[h] += sig_vec[:n_dense]
+                    self.delta_state.dense_conflict[h] += conf_vec[:n_dense]
 
-                    sw_nz = step_w[:, h].reshape(-1)[nz]
-                    mw_nz = mass_w[:, h].reshape(-1)[nz]
-                    w_nz = w_flat[nz]
-                    hit_denom = torch.zeros(
-                        self.delta_state.deep_packed_coords.shape[1],
-                        device=dev,
-                        dtype=torch.float32,
-                    )
-                    hit_denom.index_add_(0, slots_nz, w_nz)
-                    norm_scale = hit_denom[slots_nz].clamp_min(1.0)
-
-                    err_rep = (
-                        err_h[:, h]
-                        .unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3], m)
-                        .reshape(-1, m)[nz]
-                    )
-                    sig_rep = (
-                        sigs.unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3], self.config.signature_dim)
-                        .reshape(-1, self.config.signature_dim)[nz]
-                    )
-                    conf_rep = (
-                        err_sq[:, h]
-                        .unsqueeze(1)
-                        .unsqueeze(1)
-                        .expand(n_items, verts.shape[2], verts.shape[3])
-                        .reshape(-1)[nz]
-                    )
-
-                    dv = (err_rep * (sw_nz / norm_scale).unsqueeze(-1)).to(
-                        self.delta_state.deep_values.dtype
-                    )
-                    self.delta_state.deep_values[h].index_add_(0, slots_nz, dv)
-                    self.delta_state.deep_mass[h].index_add_(0, slots_nz, mw_nz)
-                    self.delta_state.deep_signatures[h].index_add_(
-                        0, slots_nz, sig_rep * mw_nz.unsqueeze(-1)
-                    )
-                    self.delta_state.deep_conflict[h].index_add_(0, slots_nz, conf_rep * mw_nz)
+                if uniq_slots.numel() > 0:
+                    owned = self.delta_state.deep_packed_coords[h, uniq_slots] == uniq_p
+                    if bool(owned.any().item()):
+                        o_slots = uniq_slots[owned]
+                        self.delta_state.deep_values[h, o_slots] += m_star[n_dense:][owned].to(
+                            self.delta_state.deep_values.dtype
+                        )
+                        self.delta_state.deep_mass[h, o_slots] += mass_vec[n_dense:][owned]
+                        self.delta_state.deep_signatures[h, o_slots] += sig_vec[n_dense:][owned]
+                        self.delta_state.deep_conflict[h, o_slots] += conf_vec[n_dense:][owned]
 
         self.delta_state.has_writes = True
 
-        # Record EVERY write cleanly (no silent 4,096 drop!) for compaction and lossless replay.
+        # Record EVERY write cleanly (no silent 4,096 drop!) for compaction.
         if record_for_compaction:
             self._delta_keys_buf.append(keys_flat.detach().clone())
             self._delta_vals_buf.append(target_for_delta_buf.detach().clone())
@@ -4475,13 +5333,6 @@ class DifferentiableLatticeMemory(nn.Module):
             self._delta_buf_count += n_items
             if base_layer is not None:
                 self._delta_buf_residualized = True
-            self.append_kv_log(
-                keys_flat,
-                vals_flat,
-                om,
-                source_ids=source_ids,
-                steps=steps,
-            )
 
         # Auto-compact before delta hash table can saturate.
         auto_compacted = 0.0
@@ -4511,12 +5362,16 @@ class DifferentiableLatticeMemory(nn.Module):
         if check_overflow and self.config.overflow_capacity > 0 and auto_compacted == 0.0:
             ovf_mask = rel_res > self.config.overflow_threshold
             if ovf_mask.any():
-                ovf_added = self.delta_state.add_overflow(
-                    keys_flat[ovf_mask], vals_flat[ovf_mask], om[ovf_mask]
+                ovf_added = self._upsert_overflow_entries(
+                    self.delta_state,
+                    keys_flat[ovf_mask],
+                    vals_flat[ovf_mask],
+                    om[ovf_mask],
+                    cos_threshold=0.98,
                 )
 
         return {
-            "num_written": float(n_items),
+            "num_written": float(orig_n_items),
             "mean_residual": float(rel_res.mean().item()),
             "overflow_added": float(ovf_added),
             "auto_compacted": auto_compacted,
@@ -4585,6 +5440,7 @@ class DifferentiableLatticeMemory(nn.Module):
         if dec != 1.0 and self.main_state.has_writes:
             # Decay precision/mass ONLY — never shrink stored dense_values / deep_values!
             self.main_state.decay_mass_(dec, min_mass_threshold=self.config.min_mass_threshold)
+            self._decay_main_kv_log_omegas(dec)
 
         if merger is not None:
             self.main_state = merger(self.main_state, self.delta_state, self.config)
@@ -4594,6 +5450,7 @@ class DifferentiableLatticeMemory(nn.Module):
             self._delta_omegas_buf.clear()
             self._delta_buf_count = 0
             self._delta_buf_residualized = False
+            self._kv_log_complete = False
             return {"compacted_via_merger": 1.0, "buffered_items": 0.0}
 
         buffered = self._delta_buf_count
@@ -4603,27 +5460,23 @@ class DifferentiableLatticeMemory(nn.Module):
             om_all = torch.cat(self._delta_omegas_buf, dim=0)
             was_residualized = self._delta_buf_residualized
 
-            # Clear delta_state before measuring residual against main_state.
-            ovf_k = (
-                self.delta_state.overflow_keys[: self.delta_state.overflow_count].clone()
-                if self.delta_state.overflow_count > 0
-                else None
+            # Keep only the latest write per key (`cos >= 0.98`) before solving.
+            keys_all, vals_all, om_all, _, _ = self._deduplicate_kv_batch(
+                keys_all, vals_all, om_all, cos_threshold=0.98
             )
-            ovf_v = (
-                self.delta_state.overflow_values[: self.delta_state.overflow_count].clone()
-                if self.delta_state.overflow_count > 0
-                else None
-            )
-            ovf_o = (
-                self.delta_state.overflow_omegas[: self.delta_state.overflow_count].clone()
-                if self.delta_state.overflow_count > 0
-                else None
-            )
+
+            # Clear delta_state completely — NEVER blindly copy delta_state.overflow into main_state!
             self.delta_state.zero_()
+
+            # Purge stale overflow entries in main_state for all compacted keys BEFORE solving!
+            self._purge_overflow_keys(self.main_state, keys_all, cos_threshold=0.98)
 
             base_states: list[tuple[LatticeMemoryState, float]] = (
                 self._states_from_layer(base_layer) if base_layer is not None else []
             )
+            if was_residualized or base_states:
+                self.main_state.record_suppressed_overflow_keys(keys_all, cos_threshold=0.98)
+
             # If base_layer was supplied at compaction time but writes were not yet residualized,
             # subtract base_layer prediction so delta only fits the residual.
             if base_states and not was_residualized:
@@ -4645,11 +5498,18 @@ class DifferentiableLatticeMemory(nn.Module):
                 delta_targets_payload = vals_all
                 raw_abs_targets = vals_all
 
-            # Precision-anchored PCG on residual (target - R_main(k)) with Laplace prior
-            # eff_alpha[node] = alpha_d + main_state.mass[node] (+ base other-fact mass)!
+            # Compute residual against main_state BEFORE releasing prior main mass of replaced keys!
             pred_main_int = self._raw_per_head_readout(keys_all, stochastic=False)  # (N, H, m)
             v_int = self._project_down(delta_targets_payload).to(torch.float32)  # (N, m)
             residual_per_head = v_int.unsqueeze(1) - pred_main_int  # (N, H, m)
+
+            # Release prior main_state mass for replaced/restated keys so updates replace cleanly
+            # while all untouched facts remain fully anchored by their existing mass!
+            _, prior_main_om, _, _ = self._lookup_prior_kv_omegas(keys_all, cos_threshold=0.98)
+            if bool((prior_main_om > 1e-8).any().item()):
+                self._release_prior_key_mass_from_state(
+                    self.main_state, keys_all, prior_main_om
+                )
 
             anchor_st = self.main_state if self.main_state.has_writes else None
             delta_solved = self._solve_state_from_kv(
@@ -4664,9 +5524,9 @@ class DifferentiableLatticeMemory(nn.Module):
                 base_anchor_states=base_states if base_states else None,
             )
             self._merge_state_into(self.main_state, delta_solved, weight=1.0)
-            if ovf_k is not None and ovf_v is not None and ovf_o is not None:
-                self.main_state.add_overflow(ovf_k, ovf_v, ovf_o)
-            # C8: Score post-merge residuals against the ACTUAL stored table (catching evictions!).
+            self._mark_kv_log_compacted()
+            # C8: Score post-compaction residuals against the ACTUAL updated table so ONLY
+            # genuine post-compaction outliers enter main_state.overflow!
             if populate_overflow and self.config.overflow_capacity > 0:
                 eval_st = base_states + [(self.main_state, 1.0)]
                 self._score_and_populate_overflow_on_states(
@@ -4683,6 +5543,7 @@ class DifferentiableLatticeMemory(nn.Module):
         if self.delta_state.has_writes:
             self._merge_state_into(self.main_state, self.delta_state, weight=1.0)
             self.delta_state.zero_()
+            self._kv_log_complete = False
         return {"compacted_linear": 1.0, "buffered_items": 0.0}
 
     @torch.no_grad()
@@ -4739,24 +5600,18 @@ class DifferentiableLatticeMemory(nn.Module):
                 dst.deep_signatures[h, c_slots] = 0
                 dst.deep_conflict[h, c_slots] = 0
 
-        # Remove matching overflow entries if present.
-        if sub.overflow_count > 0 and dst.overflow_count > 0:
-            sub_k = sub.overflow_keys[: sub.overflow_count]
-            dst_k = dst.overflow_keys[: dst.overflow_count]
-            sims = dst_k @ sub_k.transpose(0, 1)  # (C_dst, C_sub)
-            keep = sims.amax(dim=-1) < 0.995
-            if not keep.all():
-                kept_idx = keep.nonzero(as_tuple=False).squeeze(-1)
-                new_cnt = int(kept_idx.numel())
-                if new_cnt > 0:
-                    dst.overflow_keys[:new_cnt] = dst.overflow_keys[kept_idx]
-                    dst.overflow_values[:new_cnt] = dst.overflow_values[kept_idx]
-                    dst.overflow_omegas[:new_cnt] = dst.overflow_omegas[kept_idx]
-                dst.overflow_keys[new_cnt:] = 0
-                dst.overflow_values[new_cnt:] = 0
-                dst.overflow_omegas[new_cnt:] = 0
-                dst.overflow_count = new_cnt
-                dst.overflow_ptr = new_cnt % max(1, dst.overflow_keys.shape[0])
+        # Remove matching overflow entries using ALL keys owned by `delta` (`cos >= 0.98`).
+        if dst.overflow_count > 0:
+            if isinstance(delta, DifferentiableLatticeMemory):
+                sup_k = delta._layer_suppression_keys(device=dst.device)
+                if sup_k is not None and sup_k.numel() > 0:
+                    dst.purge_overflow_keys(sup_k, cos_threshold=0.98)
+            else:
+                if sub.overflow_count > 0:
+                    dst.purge_overflow_keys(sub.overflow_keys[: sub.overflow_count], cos_threshold=0.98)
+                if sub.suppressed_overflow_keys is not None and sub.suppressed_overflow_keys.numel() > 0:
+                    dst.purge_overflow_keys(sub.suppressed_overflow_keys, cos_threshold=0.98)
+        self._kv_log_complete = False
 
     # --- Ingestion from Existing KV Bank via Batched/Chunked Jacobi-PCG ---
 
@@ -5025,6 +5880,9 @@ class DifferentiableLatticeMemory(nn.Module):
             del all_idx, all_w, all_alphas, m_star, mass_vec, sig_vec, val_sum, val_sq_sum, conf_vec
 
         state.has_writes = True
+        if target_state is self._main_state and n_total > 0:
+            # Direct solve into main_state bypasses the KV log unless caller records the full log.
+            self._kv_log_complete = False
 
         # C8: Score residuals against the ACTUAL stored table AFTER hash-table insertion
         # (never against pre-eviction solver predictions!) so saturated/evicted entries
@@ -5110,9 +5968,12 @@ class DifferentiableLatticeMemory(nn.Module):
             populate_overflow=populate_overflow,
             target_state=bank.main_state,
         )
-        should_log = (n_items <= 4096) if record_kv_log is None else bool(record_kv_log)
+        should_log = True if record_kv_log is None else bool(record_kv_log)
         if should_log and n_items > 0:
-            bank.append_kv_log(keys_flat, vals_flat, om)
+            bank.append_kv_log(keys_flat, vals_flat, om, in_main=True, deduplicate=False)
+            bank._kv_log_complete = True
+        elif n_items > 0:
+            bank._kv_log_complete = False
         return bank
 
     # --- Chunky `AnyMemoryBank` Retrieval Compatibility ---
@@ -5243,6 +6104,7 @@ class DifferentiableLatticeMemory(nn.Module):
             "main_state": main_sd,
             "delta_state": delta_sd,
             "geometry_fingerprint": str(self.geometry_fingerprint),
+            "kv_log_complete": bool(self._kv_log_complete),
         }
         if self._kv_log_count > 0 and self._kv_log_keys:
             payload["kv_log"] = {
@@ -5251,6 +6113,8 @@ class DifferentiableLatticeMemory(nn.Module):
                 "omegas": torch.cat(self._kv_log_omegas, dim=0).cpu(),
                 "source_ids": list(self._kv_log_source_ids),
                 "steps": list(self._kv_log_steps),
+                "in_main": list(self._kv_log_in_main),
+                "prior_main_om": list(self._kv_log_prior_main_om),
             }
         return payload
 
@@ -5268,13 +6132,24 @@ class DifferentiableLatticeMemory(nn.Module):
                 o_t,
                 source_ids=kv_log.get("source_ids"),
                 steps=kv_log.get("steps"),
+                in_main=True,
+                deduplicate=False,
             )
+            saved_in_main = kv_log.get("in_main")
+            if isinstance(saved_in_main, list) and len(saved_in_main) == self._kv_log_count:
+                self._kv_log_in_main = [bool(x) for x in saved_in_main]
+            saved_pm = kv_log.get("prior_main_om")
+            if isinstance(saved_pm, list) and len(saved_pm) == self._kv_log_count:
+                self._kv_log_prior_main_om = [float(x) for x in saved_pm]
+        if "kv_log_complete" in ckpt:
+            self._kv_log_complete = bool(ckpt["kv_log_complete"])
+        else:
+            has_any_writes = bool(self.main_state.has_writes or self.delta_state.has_writes)
+            self._kv_log_complete = not has_any_writes
 
     def save(self, path: str | Path) -> None:
-        """Save router, projections, config, and main/delta lattice states safely for `weights_only=True`."""
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self._serialize_payload(), target)
+        """Save router, projections, config, and main/delta lattice states atomically for `weights_only=True`."""
+        _atomic_torch_save(self._serialize_payload(), Path(path))
 
     @classmethod
     def load(
@@ -5391,10 +6266,33 @@ class LayeredLatticeBank:
         """
         if self._layers_share_geometry():
             states_with_weights: list[tuple[LatticeMemoryState, float]] = []
-            for layer, w in zip(self.layers, self.layer_weights, strict=True):
+            has_any_ovf = any(
+                w > 0.0
+                and (
+                    layer.main_state.overflow_count > 0
+                    or (layer.delta_state.has_writes and layer.delta_state.overflow_count > 0)
+                )
+                for layer, w in zip(self.layers, self.layer_weights, strict=True)
+            )
+            state_suppression_keys: list[torch.Tensor | None] | None = [] if has_any_ovf else None
+            q_dev = keys.device
+            for layer_idx, (layer, w) in enumerate(
+                zip(self.layers, self.layer_weights, strict=True)
+            ):
                 states_with_weights.append((layer.main_state, w))
+                if state_suppression_keys is not None:
+                    # Attach layer's full KV log keys to its earliest state (main_state) so any
+                    # later layer (positive update OR negative unlearn) masks earlier layers'
+                    # stale overflow entries without suppressing this layer's own main_state!
+                    if layer_idx > 0 and w != 0.0:
+                        state_suppression_keys.append(layer._get_kv_log_keys_norm(device=q_dev))
+                    else:
+                        state_suppression_keys.append(None)
                 if layer.delta_state.has_writes:
                     states_with_weights.append((layer.delta_state, w))
+                    if state_suppression_keys is not None:
+                        # delta_state already carries its own `suppressed_overflow_keys`.
+                        state_suppression_keys.append(None)
             return self.layers[0]._read_uncollapsed_from_states(
                 keys,
                 states_with_weights,
@@ -5402,6 +6300,7 @@ class LayeredLatticeBank:
                 iterative_deepening=iterative_deepening,
                 uncertainty=uncertainty,
                 stochastic=stochastic,
+                state_suppression_keys=state_suppression_keys,
             )
 
         # Fallback for heterogeneous routers/configs: sum per-layer readouts.
@@ -5545,7 +6444,13 @@ class LayeredLatticeBank:
         )
         merged.load_state_dict(base.state_dict(), strict=True)
         merged.geometry_fingerprint = base.geometry_fingerprint
-        for layer, weight in zip(self.layers, self.layer_weights, strict=True):
+        for layer_idx, (layer, weight) in enumerate(
+            zip(self.layers, self.layer_weights, strict=True)
+        ):
+            if layer_idx > 0 and weight != 0.0 and merged.main_state.overflow_count > 0:
+                sup_k = layer._layer_suppression_keys(device=merged.main_state.device)
+                if sup_k is not None and sup_k.numel() > 0:
+                    merged.main_state.purge_overflow_keys(sup_k, cos_threshold=0.98)
             if layer.main_state.has_writes:
                 merged._merge_state_into(merged.main_state, layer.main_state, weight=weight)
             if layer.delta_state.has_writes:
@@ -5569,6 +6474,20 @@ class LayeredLatticeBank:
             st.deep_mass[zero_deep] = 0
             st.deep_signatures[zero_deep] = 0
             st.deep_conflict[zero_deep] = 0
+        if len(self.layers) == 1 and self.layer_weights[0] == 1.0:
+            merged._kv_log_keys = [t.clone() for t in base._kv_log_keys]
+            merged._kv_log_values = [t.clone() for t in base._kv_log_values]
+            merged._kv_log_omegas = [t.clone() for t in base._kv_log_omegas]
+            merged._kv_log_source_ids = list(base._kv_log_source_ids)
+            merged._kv_log_steps = list(base._kv_log_steps)
+            merged._kv_log_in_main = [True] * base._kv_log_count
+            merged._kv_log_prior_main_om = [0.0] * base._kv_log_count
+            merged._kv_log_count = base._kv_log_count
+            merged._kv_log_complete = base._kv_log_complete
+            merged._kv_log_keys_norm_cache = None
+        else:
+            merged.clear_kv_log()
+            merged._kv_log_complete = False
         return merged
 
     def retrieve_as_bank(
@@ -5874,20 +6793,18 @@ class MultiOrderLatticeBank:
         )
 
     def save(self, path: str | Path) -> None:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
         orders_payload: dict[int, dict[str, Any]] = {}
         for n, bank in self.lattices.items():
             mat = bank.materialize() if isinstance(bank, LayeredLatticeBank) else bank
             orders_payload[int(n)] = mat._serialize_payload()
-        torch.save(
+        _atomic_torch_save(
             {
                 "format_version": 3,
                 "kind": "multi_order_lattice",
                 "geometry_fingerprint": str(self.geometry_fingerprint),
                 "orders": orders_payload,
             },
-            target,
+            Path(path),
         )
 
     @classmethod
@@ -5945,20 +6862,59 @@ def _promote_single_delta_into(
         target = base_mat
     else:
         target = base_mat.clone_lattice(share_router=True)
+    target_was_complete = bool(target._kv_log_complete)
     if target.delta_state.has_writes:
         target.compact_delta(decay=1.0, pcg_steps=pcg_steps)
 
-    delta_src = delta.layers[-1] if isinstance(delta, LayeredLatticeBank) else delta
-    kv = delta_src.get_kv_log(device=target.main_state.device)
+    if isinstance(delta, LayeredLatticeBank):
+        can_extract_top = len(delta.layers) == 1 or (
+            len(delta.layers) == 2 and delta.layers[0] is base
+        )
+        delta_src = delta.layers[-1]
+    else:
+        can_extract_top = True
+        delta_src = delta
+
+    # ONLY replay delta's KV log when `delta_src._kv_log_complete` is strictly True!
+    kv = (
+        delta_src.get_kv_log(device=target.main_state.device)
+        if (can_extract_top and delta_src._kv_log_complete)
+        else None
+    )
     if kv is not None and vcycle_merger is None:
         k_log, v_log, om_log = kv
+        sids_log = (
+            list(delta_src._kv_log_source_ids)
+            if len(delta_src._kv_log_source_ids) == int(k_log.shape[0])
+            else None
+        )
+        steps_log = (
+            list(delta_src._kv_log_steps)
+            if len(delta_src._kv_log_steps) == int(k_log.shape[0])
+            else None
+        )
+        # Deduplicate replayed log keeping latest entry per key (`cos >= 0.98`).
+        k_log, v_log, om_log, sids_log, steps_log = target._deduplicate_kv_batch(
+            k_log, v_log, om_log, source_ids=sids_log, steps=steps_log, cos_threshold=0.98
+        )
+
         dec = float(decay)
         if dec != 1.0 and target.main_state.has_writes:
             target.main_state.decay_mass_(dec, min_mass_threshold=target.config.min_mass_threshold)
+            target._decay_main_kv_log_omegas(dec)
 
+        # Purge stale overflow entries in target BEFORE anchored replay!
+        target._purge_overflow_keys(target.main_state, k_log, cos_threshold=0.98)
+
+        # Compute residual against target BEFORE releasing prior main mass of replaced keys.
         pred_base_int = target._raw_per_head_readout(k_log, stochastic=False)  # (N, H, m)
         v_int = target._project_down(v_log).to(torch.float32)  # (N, m)
         residual_per_head = v_int.unsqueeze(1) - pred_base_int  # (N, H, m)
+
+        # Release prior main_state mass for any promoted keys that already exist in target!
+        _, prior_main_om, _, _ = target._lookup_prior_kv_omegas(k_log, cos_threshold=0.98)
+        if bool((prior_main_om > 1e-8).any().item()):
+            target._release_prior_key_mass_from_state(target.main_state, k_log, prior_main_om)
 
         anchor_st = target.main_state if target.main_state.has_writes else None
         delta_solved = target._solve_state_from_kv(
@@ -5972,30 +6928,30 @@ def _promote_single_delta_into(
             anchor_state=anchor_st,
         )
         target._merge_state_into(target.main_state, delta_solved, weight=1.0)
-        # Preserve any overflow entries from delta & score actual post-merge table (C8).
-        for st_d in (delta_src.main_state, delta_src.delta_state):
-            if st_d.overflow_count > 0:
-                c = st_d.overflow_count
-                target.main_state.add_overflow(
-                    st_d.overflow_keys[:c], st_d.overflow_values[:c], st_d.overflow_omegas[:c]
-                )
+        # Re-score post-promotion outliers against the updated target table (NEVER blindly copy!).
         if target.config.overflow_capacity > 0:
             target._score_and_populate_overflow_on_states(
                 target.main_state, [(target.main_state, 1.0)], k_log, v_log, om_log
             )
-        target.append_kv_log(
+        target._upsert_kv_log(
             k_log,
             v_log,
             om_log,
-            source_ids=delta_src._kv_log_source_ids if delta_src._kv_log_source_ids else None,
-            steps=delta_src._kv_log_steps if delta_src._kv_log_steps else None,
+            in_main=True,
+            source_ids=sids_log,
+            steps=steps_log,
+            cos_threshold=0.98,
+            deduplicate_existing=True,
         )
+        # Preserve completeness accurately: if `target` already had unlogged facts, it MUST
+        # stay `_kv_log_complete = False` so downstream merges never drop its unlogged facts!
+        target._kv_log_complete = bool(target_was_complete and delta_src._kv_log_complete)
         return target, {
             "method": "anchored_replay",
             "replayed_items": int(k_log.shape[0]),
         }
 
-    # Opaque fallback when raw KV log is absent or explicit vcycle_merger is requested.
+    # Opaque fallback when raw KV log is absent/incomplete or explicit vcycle_merger is requested.
     return _merge_two_single_opaque(target, delta, vcycle_merger=vcycle_merger)
 
 
@@ -6051,18 +7007,24 @@ def _merge_two_single_opaque(
         }
 
     merged_mem = to_lattice_memory_state(merged_st, a_c.config, template=a_c.main_state)
-    # Preserve overflow entries from BOTH a and b (b second so newer entries overwrite exact ties).
-    for src_st in (a_c.main_state, b_c.main_state):
-        if src_st.overflow_count > 0:
-            c = src_st.overflow_count
-            merged_mem.add_overflow(
-                src_st.overflow_keys[:c], src_st.overflow_values[:c], src_st.overflow_omegas[:c]
-            )
+    # Purge any stale `a` overflow entries updated by `b`, then upsert `b`'s overflow entries.
+    b_sup = b_c._layer_suppression_keys(device=merged_mem.device)
+    if b_sup is not None and b_sup.numel() > 0:
+        merged_mem.purge_overflow_keys(b_sup, cos_threshold=0.98)
+    if b_c.main_state.overflow_count > 0:
+        c = b_c.main_state.overflow_count
+        merged_mem.upsert_overflow(
+            b_c.main_state.overflow_keys[:c],
+            b_c.main_state.overflow_values[:c],
+            b_c.main_state.overflow_omegas[:c],
+            cos_threshold=0.98,
+        )
 
     out = a_c.clone_lattice(share_router=True)
     out.main_state = merged_mem.to(device=a_c.main_state.device, dtype=a_c.main_state.dtype)
     out.delta_state.zero_()
     out.clear_kv_log()
+    out._kv_log_complete = False
     return out, diag_dict
 
 
@@ -6164,8 +7126,14 @@ def merge_lattice_banks(
                 mat_a = a_n.materialize() if isinstance(a_n, LayeredLatticeBank) else a_n
                 merged_orders[n] = mat_a.clone_lattice(share_router=True)
             elif a_n is not None and b_n is not None:
+                b_is_multi_layer = isinstance(b_n, LayeredLatticeBank) and len(b_n.layers) > 1
                 b_src = b_n.layers[-1] if isinstance(b_n, LayeredLatticeBank) else b_n
-                if vcycle_merger is None and prefer_replay and b_src.has_kv_log:
+                if (
+                    vcycle_merger is None
+                    and prefer_replay
+                    and not b_is_multi_layer
+                    and b_src.has_complete_kv_log
+                ):
                     m_n, d_n = _promote_single_delta_into(
                         a_n, b_n, decay=decay, pcg_steps=pcg_steps, in_place=False
                     )
@@ -6180,8 +7148,14 @@ def merge_lattice_banks(
             return out_multi, {"orders": order_diags}
         return out_multi
 
+    b_is_multi_layer_s = isinstance(b, LayeredLatticeBank) and len(b.layers) > 1
     b_src_s = b.layers[-1] if isinstance(b, LayeredLatticeBank) else b
-    if vcycle_merger is None and prefer_replay and b_src_s.has_kv_log:
+    if (
+        vcycle_merger is None
+        and prefer_replay
+        and not b_is_multi_layer_s
+        and b_src_s.has_complete_kv_log
+    ):
         merged_s, diag_s = _promote_single_delta_into(
             a, b, decay=decay, pcg_steps=pcg_steps, in_place=False
         )

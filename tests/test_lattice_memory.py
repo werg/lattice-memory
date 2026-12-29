@@ -733,10 +733,12 @@ def test_lsm_delta_overwrite_overflow_compaction_and_checkpoint(tmp_path: Path) 
     assert F.cosine_similarity(ro_ovf.reconstructed, v_ovf, dim=-1).item() > 0.99
 
     # Compact delta -> main via localized PCG; delta_state resets to empty while recall persists!
+    # Because PCG now fits `k_ovf` accurately into `main_state`, it is no longer blindly copied
+    # into `main_state.overflow`, while recall stays > 0.98!
     comp_stats = bank.compact_delta(decay=0.995)
     assert comp_stats["compacted_via_pcg"] == 1.0
     assert not bank.delta_state.has_writes
-    assert bank.main_state.overflow_count >= 1
+    assert bank.main_state.overflow_count == 0
     ro_after = bank.read_uncollapsed(k_ovf)
     assert F.cosine_similarity(ro_after.reconstructed, v_ovf, dim=-1).item() > 0.98
 
@@ -1469,3 +1471,412 @@ def test_c10_cumulative_matryoshka_slots_c11_weights_only_and_c12_anticollapse(t
     layered_b = LayeredLatticeBank([bank])
     for obj in (bank, layered_b, mo_bank):
         assert isinstance(obj.num_records, int) and obj.num_records > 0
+
+
+# ---------------------------------------------------------------------------
+# 11. Re-Review Regression Tests (Items 1, 2, 5, 6, 8 & Atomic Saves)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_correct_cached_fact_batched_session_and_promote() -> None:
+    """Item 1: Batched writes fit in table, and cached facts are cleanly corrected in session, compaction, and promotion."""
+    torch.manual_seed(5101)
+    cfg = _make_small_config(
+        key_dim=64,
+        value_dim=64,
+        shared_payload_dim=64,
+        num_heads=8,
+        simplex_dim=4,
+        dyadic_depths=(1, 2, 4, 8, 16, 32, 64, 128),
+        deep_table_size=16384,
+        signature_dim=32,
+        num_paths_per_head=2,
+        pcg_steps=10,
+        overflow_capacity=4096,
+    )
+    base_k = F.normalize(torch.randn(200, cfg.key_dim), dim=-1)
+    base_v = F.normalize(torch.randn(200, cfg.shared_payload_dim), dim=-1)
+    router = DistributionalLatticeRouter(cfg)
+    router.init_from_keys(base_k)
+
+    # Part A: Batched write_delta (batch=64) fits accurately without dumping into overflow!
+    g = DifferentiableLatticeMemory(cfg, router=router)
+    g.eval()
+    for s in range(0, 200, 64):
+        g.write_delta(base_k[s : s + 64], base_v[s : s + 64])
+    assert g.delta_state.overflow_count == 0
+    g.compact_delta(decay=1.0)
+    assert g.main_state.overflow_count == 0
+
+    # Part B: Explicitly force all 20 target facts into `g.main_state.overflow` to test the
+    # hardest cached-fact correction path (session view, session compaction, promotion, materialize)!
+    k_corr = base_k[:20]
+    v_old = base_v[:20]
+    v_new = F.normalize(torch.randn(20, cfg.shared_payload_dim), dim=-1)
+    g.main_state.upsert_overflow(k_corr, v_old, torch.ones(20))
+    assert g.main_state.overflow_count == 20
+
+    sess = DifferentiableLatticeMemory(cfg, router=router)
+    sess.sig_proj.copy_(g.sig_proj)
+    sess.eval()
+    layered = LayeredLatticeBank([g, sess])
+    for s in range(0, 20, 4):
+        layered.write_delta(k_corr[s : s + 4], v_new[s : s + 4])
+
+    # Read-only global bank `g` must remain completely unmutated!
+    assert g.main_state.overflow_count == 20
+    g_out = g.read_uncollapsed(k_corr).reconstructed
+    assert int((F.cosine_similarity(g_out, v_old, dim=-1) > 0.95).sum().item()) == 20
+
+    # Session view before compaction: 20/20 new, 0/20 old!
+    out_sess = layered.read_uncollapsed(k_corr).reconstructed
+    assert int((F.cosine_similarity(out_sess, v_new, dim=-1) > 0.90).sum().item()) == 20
+    assert int((F.cosine_similarity(out_sess, v_old, dim=-1) > 0.90).sum().item()) == 0
+
+    # Session view after session compaction: 20/20 new, 0/20 old!
+    layered.compact_delta(decay=1.0)
+    out_comp = layered.read_uncollapsed(k_corr).reconstructed
+    assert int((F.cosine_similarity(out_comp, v_new, dim=-1) > 0.90).sum().item()) == 20
+    assert int((F.cosine_similarity(out_comp, v_old, dim=-1) > 0.90).sum().item()) == 0
+
+    # Materialized view: 20/20 new, 0/20 old!
+    out_mat = layered.materialize().read_uncollapsed(k_corr).reconstructed
+    assert int((F.cosine_similarity(out_mat, v_new, dim=-1) > 0.90).sum().item()) == 20
+    assert int((F.cosine_similarity(out_mat, v_old, dim=-1) > 0.90).sum().item()) == 0
+
+    # Global after promotion: 20/20 new, 0/20 old, and untouched facts preserved!
+    promoted = promote_delta_into(g, sess)
+    out_prom = promoted.read_uncollapsed(k_corr).reconstructed
+    assert int((F.cosine_similarity(out_prom, v_new, dim=-1) > 0.90).sum().item()) == 20
+    assert int((F.cosine_similarity(out_prom, v_old, dim=-1) > 0.90).sum().item()) == 0
+    out_keep = promoted.read_uncollapsed(base_k[20:]).reconstructed
+    assert float(F.cosine_similarity(out_keep, base_v[20:], dim=-1).mean().item()) > 0.95
+
+
+def test_r2_unlearn_cached_fact_via_negative_layer() -> None:
+    """Item 1: Negative-weight unlearning layer suppresses 100/100 cached package facts while keeping 100/100 kept facts."""
+    torch.manual_seed(5102)
+    cfg = _make_small_config(
+        key_dim=64,
+        value_dim=64,
+        shared_payload_dim=64,
+        num_heads=8,
+        simplex_dim=4,
+        dyadic_depths=(1, 2, 4, 8, 16, 32, 64, 128),
+        deep_table_size=16384,
+        signature_dim=32,
+        num_paths_per_head=2,
+        pcg_steps=10,
+        overflow_capacity=4096,
+    )
+    keep_k = F.normalize(torch.randn(100, cfg.key_dim), dim=-1)
+    keep_v = F.normalize(torch.randn(100, cfg.shared_payload_dim), dim=-1)
+    pkg_k = F.normalize(torch.randn(100, cfg.key_dim), dim=-1)
+    pkg_v = F.normalize(torch.randn(100, cfg.shared_payload_dim), dim=-1)
+
+    router = DistributionalLatticeRouter(cfg)
+    router.init_from_keys(torch.cat([keep_k, pkg_k], dim=0))
+
+    g = DifferentiableLatticeMemory(cfg, router=router)
+    g.eval()
+    g.write_delta(pkg_k, pkg_v)
+    g.write_delta(keep_k, keep_v)
+    g.compact_delta(decay=1.0)
+    # Explicitly populate g's overflow cache with ALL 100 package + 100 kept facts!
+    g.main_state.upsert_overflow(pkg_k, pkg_v, torch.ones(100))
+    g.main_state.upsert_overflow(keep_k, keep_v, torch.ones(100))
+    assert g.main_state.overflow_count == 200
+
+    pkg = DifferentiableLatticeMemory(cfg, router=router)
+    pkg.sig_proj.copy_(g.sig_proj)
+    pkg.eval()
+    pkg.write_delta(pkg_k, pkg_v)
+    pkg.compact_delta(decay=1.0)
+
+    def _readable(bank: DifferentiableLatticeMemory | LayeredLatticeBank, k: torch.Tensor, v: torch.Tensor) -> int:
+        out = bank.read_uncollapsed(k).reconstructed
+        return int(((F.cosine_similarity(out, v, dim=-1) > 0.9) & (out.norm(dim=-1) > 0.5)).sum().item())
+
+    minus = LayeredLatticeBank([g, pkg], layer_weights=[1.0, -1.0])
+    assert _readable(minus, pkg_k, pkg_v) == 0
+    assert _readable(minus, keep_k, keep_v) == 100
+
+    mat = minus.materialize()
+    assert _readable(mat, pkg_k, pkg_v) == 0
+    assert _readable(mat, keep_k, keep_v) == 100
+
+    # Also verify direct `subtract_delta` purges cached package facts cleanly!
+    g_sub = g.clone_lattice(share_router=True)
+    g_sub.subtract_delta(pkg)
+    assert _readable(g_sub, pkg_k, pkg_v) == 0
+    assert _readable(g_sub, keep_k, keep_v) == 100
+
+
+def test_r3_merge_chain_with_partial_log_and_completeness_tracking(tmp_path: Path) -> None:
+    """Item 2: `_kv_log_complete` prevents partial logs from dropping unlogged facts across merge/promote chains."""
+    torch.manual_seed(5103)
+    cfg = _make_small_config(
+        key_dim=64,
+        value_dim=64,
+        shared_payload_dim=64,
+        num_heads=8,
+        simplex_dim=4,
+        dyadic_depths=(1, 2, 4, 8, 16, 32, 64, 128),
+        deep_table_size=16384,
+        signature_dim=32,
+        num_paths_per_head=2,
+        pcg_steps=10,
+        overflow_capacity=4096,
+    )
+    x_k, x_v = F.normalize(torch.randn(300, cfg.key_dim), dim=-1), F.normalize(torch.randn(300, cfg.shared_payload_dim), dim=-1)
+    y_k, y_v = F.normalize(torch.randn(300, cfg.key_dim), dim=-1), F.normalize(torch.randn(300, cfg.shared_payload_dim), dim=-1)
+    s_k, s_v = F.normalize(torch.randn(8, cfg.key_dim), dim=-1), F.normalize(torch.randn(8, cfg.shared_payload_dim), dim=-1)
+    d_k, d_v = F.normalize(torch.randn(50, cfg.key_dim), dim=-1), F.normalize(torch.randn(50, cfg.shared_payload_dim), dim=-1)
+
+    router = DistributionalLatticeRouter(cfg)
+    router.init_from_keys(torch.cat([x_k, y_k, s_k, d_k], dim=0))
+    proto = DifferentiableLatticeMemory(cfg, router=router)
+
+    def _bank_with(k: torch.Tensor, v: torch.Tensor) -> DifferentiableLatticeMemory:
+        b = DifferentiableLatticeMemory(cfg, router=router)
+        b.sig_proj.copy_(proto.sig_proj)
+        b.eval()
+        b.write_delta(k, v)
+        b.compact_delta(decay=1.0)
+        return b
+
+    def _cos(bank: DifferentiableLatticeMemory, k: torch.Tensor, v: torch.Tensor) -> float:
+        return float(F.cosine_similarity(bank.read_uncollapsed(k).reconstructed, v, dim=-1).mean().item())
+
+    # 1. Chain: 300 + 300 opaque merge -> promote 8-fact session -> merge into third bank!
+    x, y = _bank_with(x_k, x_v), _bank_with(y_k, y_v)
+    x.clear_kv_log()
+    y.clear_kv_log()
+    assert not x._kv_log_complete and not y._kv_log_complete
+    merged = merge_lattice_banks(x, y)
+    assert not merged._kv_log_complete
+    assert _cos(merged, x_k, x_v) > 0.95
+    assert _cos(merged, y_k, y_v) > 0.95
+
+    merged = promote_delta_into(merged, _bank_with(s_k, s_v))
+    assert not merged._kv_log_complete  # MUST remain False because x & y are unlogged!
+    assert _cos(merged, s_k, s_v) > 0.95
+
+    out = promote_delta_into(_bank_with(d_k, d_v), merged)
+    assert not out._kv_log_complete
+    assert _cos(out, x_k, x_v) > 0.95
+    assert _cos(out, y_k, y_v) > 0.95
+    assert _cos(out, s_k, s_v) > 0.95
+    assert _cos(out, d_k, d_v) > 0.95
+
+    # 2. Direct `_solve_state_from_kv` into `main_state` without log, then 10 writes, then merge!
+    b_raw = DifferentiableLatticeMemory(cfg, router=router)
+    b_raw.sig_proj.copy_(proto.sig_proj)
+    b_raw.main_state = b_raw._solve_state_from_kv(x_k, x_v, torch.ones(300), target_state=b_raw.main_state)
+    b_raw.eval()
+    assert not b_raw._kv_log_complete
+    b_raw.write_delta(s_k, s_v)
+    b_raw.compact_delta(decay=1.0)
+    assert not b_raw._kv_log_complete
+    m2 = merge_lattice_banks(_bank_with(d_k, d_v), b_raw)
+    assert _cos(m2, x_k, x_v) > 0.95
+    assert _cos(m2, s_k, s_v) > 0.95
+    assert _cos(m2, d_k, d_v) > 0.95
+
+    # 3. `from_existing_kv` logs ALL entries past old 4,096 cap with `_kv_log_complete == True`!
+    k_big = F.normalize(torch.randn(4200, cfg.key_dim), dim=-1)
+    v_big = F.normalize(torch.randn(4200, cfg.shared_payload_dim), dim=-1)
+    b_big = DifferentiableLatticeMemory.from_existing_kv(
+        router, k_big, v_big, config=cfg, pcg_steps=4, populate_overflow=False
+    )
+    assert b_big._kv_log_complete is True
+    assert b_big._kv_log_count == 4200
+
+    # 4. Save/load preserves `_kv_log_complete`, and legacy checkpoints without key default to False!
+    p_comp = tmp_path / "complete.pt"
+    s_bank = _bank_with(s_k, s_v)
+    s_bank.save(p_comp)
+    assert DifferentiableLatticeMemory.load(p_comp)._kv_log_complete is True
+
+    p_incomp = tmp_path / "incomplete.pt"
+    merged.save(p_incomp)
+    assert DifferentiableLatticeMemory.load(p_incomp)._kv_log_complete is False
+
+    # Simulate legacy checkpoint missing `kv_log_complete` key.
+    legacy_payload = s_bank._serialize_payload()
+    legacy_payload.pop("kv_log_complete", None)
+    p_leg = tmp_path / "legacy.pt"
+    torch.save(legacy_payload, p_leg)
+    assert DifferentiableLatticeMemory.load(p_leg)._kv_log_complete is False
+
+
+def test_r4_strict_overflow_threshold_zero_false_hits() -> None:
+    """Item 5: Strict `0.98–0.995` overflow gate gives exact 0.000 on never-stored neighbors up to cos 0.979."""
+    torch.manual_seed(5104)
+    cfg = _make_small_config(
+        key_dim=64,
+        value_dim=64,
+        shared_payload_dim=64,
+        num_heads=4,
+        simplex_dim=4,
+        overflow_capacity=256,
+    )
+    assert cfg.overflow_match_cos == 0.995
+    bank = DifferentiableLatticeMemory(cfg)
+    bank.eval()
+
+    k_stored = F.normalize(torch.randn(32, cfg.key_dim), dim=-1)
+    v_stored = F.normalize(torch.randn(32, cfg.shared_payload_dim), dim=-1)
+    bank.main_state.upsert_overflow(k_stored, v_stored, torch.ones(32))
+
+    # Construct orthogonal unit noise to dial exact cosine similarity to `k_stored`.
+    noise = torch.randn(32, cfg.key_dim)
+    noise = F.normalize(noise - (noise * k_stored).sum(dim=-1, keepdim=True) * k_stored, dim=-1)
+
+    for cos_t in (0.70, 0.80, 0.85, 0.90, 0.95, 0.979):
+        q = cos_t * k_stored + math.sqrt(1.0 - cos_t * cos_t) * noise
+        _, gate = bank._query_overflow(q)
+        assert float(gate.max().item()) == 0.0, f"Expected 0.0 gate at cos={cos_t}, got {gate.max().item()}"
+
+    # Mid-ramp check at cos=0.9875 -> gate ~ 0.5; exact match >= 0.995 -> gate == 1.0!
+    q_mid = 0.9875 * k_stored + math.sqrt(1.0 - 0.9875**2) * noise
+    _, gate_mid = bank._query_overflow(q_mid)
+    assert 0.45 < float(gate_mid.mean().item()) < 0.55
+
+    vals_exact, gate_exact = bank._query_overflow(k_stored)
+    assert float(gate_exact.min().item()) == 1.0
+    assert float(F.cosine_similarity(vals_exact, v_stored, dim=-1).mean().item()) > 0.999
+
+
+def test_r5_restated_fact_true_replacement_lattice_and_cache() -> None:
+    """Item 6: Fact restated 10x then corrected once replaces cleanly (even with overflow_capacity=0) without hurting untouched facts."""
+    torch.manual_seed(5105)
+    base_k = F.normalize(torch.randn(200, 64), dim=-1)
+    base_v = F.normalize(torch.randn(200, 64), dim=-1)
+    tk = F.normalize(torch.randn(1, 64), dim=-1)
+    v_old = F.normalize(torch.randn(1, 64), dim=-1)
+    v_new = F.normalize(torch.randn(1, 64), dim=-1)
+
+    for ovf_cap in (0, 256):
+        cfg = _make_small_config(
+            key_dim=64,
+            value_dim=64,
+            shared_payload_dim=64,
+            num_heads=8,
+            simplex_dim=4,
+            dyadic_depths=(1, 2, 4, 8, 16, 32, 64, 128),
+            deep_table_size=16384,
+            signature_dim=32,
+            num_paths_per_head=2,
+            pcg_steps=10,
+            overflow_capacity=ovf_cap,
+        )
+        router = DistributionalLatticeRouter(cfg)
+        router.init_from_keys(base_k)
+        bank = DifferentiableLatticeMemory(cfg, router=router)
+        bank.eval()
+        bank.write_delta(base_k, base_v)
+        bank.compact_delta(decay=1.0)
+
+        for _ in range(10):
+            bank.write_delta(tk, v_old)
+            bank.compact_delta(decay=1.0)
+
+        bank.write_delta(tk, v_new)
+        out_pre = bank.read_uncollapsed(tk).reconstructed
+        assert float(F.cosine_similarity(out_pre, v_new, dim=-1).item()) > 0.90
+        assert float(F.cosine_similarity(out_pre, v_old, dim=-1).item()) < 0.25
+
+        bank.compact_delta(decay=1.0)
+        out_post = bank.read_uncollapsed(tk).reconstructed
+        assert float(F.cosine_similarity(out_post, v_new, dim=-1).item()) > 0.95
+        assert float(F.cosine_similarity(out_post, v_old, dim=-1).item()) < 0.25
+
+        # All 200 untouched base facts remain fully preserved!
+        out_base = bank.read_uncollapsed(base_k).reconstructed
+        assert float(F.cosine_similarity(out_base, base_v, dim=-1).mean().item()) > 0.95
+
+
+def test_r6_balance_penalty_interior_and_atomic_concurrent_saves(tmp_path: Path) -> None:
+    """Item 8 + Atomic Saves: Balance penalty vanishes on interior simplex point `[0.6, 0.2, 0.1, 0.1]`, fires >0.15 on uniform collapse, and concurrent saves never corrupt."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lattice_memory.compression import (
+        from_lattice_memory_state,
+        load_compressed_lattice,
+        save_compressed_lattice,
+    )
+
+    torch.manual_seed(5106)
+    cfg = _make_small_config(
+        key_dim=32,
+        value_dim=32,
+        shared_payload_dim=32,
+        num_heads=4,
+        simplex_dim=4,
+        dyadic_depths=(1, 2, 4, 8),
+        deep_table_size=256,
+        signature_dim=16,
+    )
+    bank = DifferentiableLatticeMemory(cfg)
+
+    # Interior well-spread simplex point `[0.6, 0.2, 0.1, 0.1]` cyclically balanced across 4 items -> exact 0.0!
+    p_base = torch.tensor(
+        [
+            [0.6, 0.2, 0.1, 0.1],
+            [0.1, 0.6, 0.2, 0.1],
+            [0.1, 0.1, 0.6, 0.2],
+            [0.2, 0.1, 0.1, 0.6],
+        ],
+        dtype=torch.float32,
+    )
+    interior_paths = p_base.view(4, 1, 1, 4).expand(4, cfg.num_heads, cfg.num_paths_per_head, 4)
+    interior_loss = float(bank.router.load_balance_loss(interior_paths).item())
+    interior_no_ac = float(
+        bank.router.load_balance_loss(interior_paths, anti_collapse_weight=0.0).item()
+    )
+    assert interior_loss < 1e-12, f"Expected ~0.0 balance penalty on interior point, got {interior_loss}"
+    assert interior_loss == interior_no_ac, (
+        f"Anti-collapse term must be exact 0.0 on interior point, got {interior_loss - interior_no_ac}"
+    )
+
+    # Uniform collapse `[0.25, 0.25, 0.25, 0.25]` -> strong penalty > 0.15!
+    uniform_paths = torch.full(
+        (4, cfg.num_heads, cfg.num_paths_per_head, 4), 0.25, dtype=torch.float32
+    )
+    collapse_loss = float(bank.router.load_balance_loss(uniform_paths).item())
+    assert collapse_loss > 0.15, f"Expected > 0.15 penalty on uniform collapse, got {collapse_loss}"
+
+    # Atomic concurrent saves across 8 threads to the exact same path for single, multi-order, and compressed!
+    k = F.normalize(torch.randn(16, cfg.key_dim), dim=-1)
+    v = F.normalize(torch.randn(16, cfg.shared_payload_dim), dim=-1)
+    bank.write_delta(k, v)
+    bank.compact_delta(decay=1.0)
+    mo_bank = MultiOrderLatticeBank({1: bank, 2: bank.clone_lattice(share_router=True)})
+    l_state = from_lattice_memory_state(bank.main_state, cfg)
+
+    p_single = tmp_path / "concurrent_single.pt"
+    p_multi = tmp_path / "concurrent_multi.pt"
+    p_comp = tmp_path / "concurrent_comp.pt"
+
+    def _worker(tid: int) -> None:
+        for _ in range(5):
+            bank.save(p_single)
+            mo_bank.save(p_multi)
+            save_compressed_lattice(l_state, p_comp)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(_worker, i) for i in range(8)]
+        for fut in futs:
+            fut.result()
+
+    # No leftover temp files and all 3 targets load cleanly with `weights_only=True`!
+    leftovers = [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+    assert not leftovers, f"Leftover temp files found: {leftovers}"
+    assert torch.allclose(
+        bank.read_uncollapsed(k).reconstructed,
+        DifferentiableLatticeMemory.load(p_single).read_uncollapsed(k).reconstructed,
+        atol=1e-5,
+    )
+    assert MultiOrderLatticeBank.load(p_multi).ngram_orders == (1, 2)
+    assert load_compressed_lattice(p_comp) is not None

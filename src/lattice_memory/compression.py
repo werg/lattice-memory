@@ -23,12 +23,32 @@ Provides the complete compression and storage lifecycle for Differentiable Latti
 from __future__ import annotations
 
 import math
+import os
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import torch
+
+
+def _atomic_torch_save(payload: Any, target: Path) -> None:
+    """Write a torch payload atomically via unique same-directory temp file + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 # =============================================================================
 # Defaults & Core Lattice State Containers (duck-type compatible with chunky.kb.lattice)
@@ -2177,7 +2197,7 @@ def save_compressed_lattice(
         "geometry": qstate.geometry,
         "heads": heads_payload,
     }
-    torch.save(payload, out_path)
+    _atomic_torch_save(payload, out_path)
     return qstate.footprint()
 
 
