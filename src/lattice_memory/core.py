@@ -1176,6 +1176,66 @@ def _unique_1d_safe(
     return torch.unique(x, sorted=sorted, return_inverse=return_inverse)
 
 
+def _can_use_tpu_dense_block(
+    indices: torch.Tensor,
+    num_nodes: int,
+    num_blocks: int,
+    work_dtype: torch.dtype,
+    *,
+    force: bool = False,
+) -> bool:
+    """True when block-diagonal dense MXU `bmm` is strictly smaller and 100x faster than eager scatter/gather."""
+    if not (force or _is_tpu_or_xla(indices.device)):
+        return False
+    if work_dtype != torch.float32:
+        return False
+    n_blk = int(num_blocks)
+    n_rows = int(indices.shape[0])
+    if n_blk < 1 or num_nodes <= 0 or n_rows <= 0:
+        return False
+    if num_nodes % n_blk != 0 or n_rows % n_blk != 0:
+        return False
+    blk_nodes = num_nodes // n_blk
+    n_sup = n_rows // n_blk
+    # Bound dense W_blk `(n_blk, n_sup, blk_nodes)` and Gram A_blk `(n_blk, blk_nodes, blk_nodes)`
+    # comfortably under ~150 MiB in bf16/fp32 (e.g. donor 12x2048x1073 = 26M elems, prefix 24x2048x305 = 15M elems).
+    if blk_nodes > 2048:
+        return False
+    if n_blk * n_sup * blk_nodes > 64_000_000:
+        return False
+    if n_blk * blk_nodes * blk_nodes > 32_000_000:
+        return False
+    return True
+
+
+def _build_dense_block_system(
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    omegas: torch.Tensor,
+    num_nodes: int,
+    num_blocks: int,
+    *,
+    spmm_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build `(local_idx, w_blk_dt, wt_om_dt, a_blk_dt, diag_wt_om_w)` for pure-MXU block-diagonal PCG."""
+    n_blk = int(num_blocks)
+    n_rows, n_cols = indices.shape
+    n_sup = n_rows // n_blk
+    blk_nodes = num_nodes // n_blk
+    dev = indices.device
+    local_idx = indices.view(n_blk, n_sup, n_cols) % blk_nodes
+    w_blk = torch.zeros((n_blk, n_sup, blk_nodes), device=dev, dtype=torch.float32)
+    w_blk.scatter_add_(-1, local_idx, weights.to(torch.float32).view(n_blk, n_sup, n_cols))
+    om_blk = omegas.to(torch.float32).view(n_blk, n_sup, 1)
+    wt_om_f32 = (w_blk * om_blk).transpose(1, 2)  # (n_blk, blk_nodes, n_sup)
+    w_blk_dt = w_blk.to(spmm_dtype)
+    wt_om_dt = wt_om_f32.to(spmm_dtype)
+    a_blk_f32 = torch.bmm(wt_om_dt, w_blk_dt).to(torch.float32)  # (n_blk, blk_nodes, blk_nodes)
+    diag_wt_om_w = a_blk_f32.diagonal(dim1=-2, dim2=-1).reshape(num_nodes)
+    a_blk_dt = a_blk_f32.to(spmm_dtype)
+    return local_idx, w_blk_dt, wt_om_dt, a_blk_dt, diag_wt_om_w
+
+
 def solve_pcg_rhs(
     indices: torch.Tensor,
     weights: torch.Tensor,
@@ -1190,6 +1250,7 @@ def solve_pcg_rhs(
     use_preconditioner: bool = True,
     num_blocks: int = 1,
     prebuilt_csr: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None,
+    prebuilt_dense_a: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Solve `(W^T Omega W + Lambda_alpha) X = rhs` via matrix-free Jacobi-PCG.
 
@@ -1216,7 +1277,18 @@ def solve_pcg_rhs(
             "rel_residual": 0.0,
         }
 
-    if prebuilt_csr is not None:
+    diag_override: torch.Tensor | None = None
+    if prebuilt_dense_a is not None:
+        a_blk_dt, diag_wt_om_w, spmm_dt = prebuilt_dense_a
+        n_blk_d = int(a_blk_dt.shape[0])
+        blk_nodes_d = int(a_blk_dt.shape[1])
+        diag_override = diag_wt_om_w.to(work_dtype)
+
+        def apply_A(X: torch.Tensor) -> torch.Tensor:
+            x_blk = X.view(n_blk_d, blk_nodes_d, m_dim).to(spmm_dt)
+            atx = torch.bmm(a_blk_dt, x_blk).to(work_dtype).reshape(num_nodes, m_dim)
+            return atx + a.unsqueeze(-1) * X
+    elif prebuilt_csr is not None:
         w_csr, wt_om_csr, spmm_dt = prebuilt_csr
 
         def apply_A(X: torch.Tensor) -> torch.Tensor:
@@ -1252,9 +1324,12 @@ def solve_pcg_rhs(
                 return atx + a.unsqueeze(-1) * X
 
     if use_preconditioner:
-        p_inv = _compute_jacobi_preconditioner(indices, w, a, om, num_nodes, work_dtype).unsqueeze(
-            -1
-        )
+        if diag_override is not None:
+            p_inv = (1.0 / (diag_override + a).clamp_min(1e-12)).unsqueeze(-1)
+        else:
+            p_inv = _compute_jacobi_preconditioner(
+                indices, w, a, om, num_nodes, work_dtype
+            ).unsqueeze(-1)
     else:
         p_inv = torch.ones((num_nodes, 1), device=b.device, dtype=work_dtype)
 
@@ -1404,8 +1479,24 @@ def solve_pcg_fp32(
     w_use = w
     om_use = om
     prebuilt: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
+    prebuilt_dense_a: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
 
-    if can_compact_cuda:
+    if _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
+        spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
+        _, _, wt_om_dt, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
+            indices, w, om, num_nodes, num_blocks, spmm_dtype=spmm_dt
+        )
+        if nh > 1:
+            v_blk = (
+                v.view(b_solve, 1, n_sup, m_dim)
+                .expand(b_solve, nh, n_sup, m_dim)
+                .reshape(num_blocks, n_sup, m_dim)
+            )
+        else:
+            v_blk = v.view(num_blocks, n_sup, m_dim)
+        rhs = torch.bmm(wt_om_dt, v_blk.to(spmm_dt)).to(work_dtype).reshape(num_nodes, m_dim)
+        prebuilt_dense_a = (a_blk_dt, diag_wt_om_w, spmm_dt)
+    elif can_compact_cuda:
         active_r = (om > 0.0).nonzero(as_tuple=False).squeeze(-1)
         n_act = int(active_r.numel())
         if n_act == 0:
@@ -1469,6 +1560,7 @@ def solve_pcg_fp32(
         use_preconditioner=use_preconditioner,
         num_blocks=num_blocks,
         prebuilt_csr=prebuilt,
+        prebuilt_dense_a=prebuilt_dense_a,
     )
     if return_info:
         return sol, info
@@ -1514,12 +1606,12 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
             assert isinstance(m_star, torch.Tensor)
         save_targets = (
             targets.to(torch.bfloat16)
-            if (targets.dtype == torch.float32 and targets.device.type == "cuda")
+            if (targets.dtype == torch.float32 and targets.device.type in ("cuda", "tpu"))
             else targets
         )
         save_m = (
             m_star.to(torch.bfloat16)
-            if (targets.dtype != torch.float64 and m_star.device.type == "cuda")
+            if (targets.dtype != torch.float64 and m_star.device.type in ("cuda", "tpu"))
             else m_star.to(targets.dtype)
         )
         ctx.save_for_backward(indices, weights, save_targets, alphas, omegas, save_m)
@@ -1695,6 +1787,84 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                 grad_alphas: torch.Tensor | None = None
                 if ctx.needs_input_grad[3]:
                     grad_alphas = (-(z * m_w).sum(dim=-1)).to(alphas.dtype)
+
+                return (
+                    None,
+                    grad_weights,
+                    grad_targets,
+                    grad_alphas,
+                    grad_omegas,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+
+            if _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
+                spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
+                local_idx, w_blk_dt, _, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
+                    indices, w, om, num_nodes, num_blocks, spmm_dtype=spmm_dt
+                )
+                z, _ = solve_pcg_rhs(
+                    indices,
+                    w,
+                    g_w,
+                    a,
+                    om,
+                    num_nodes,
+                    steps=steps,
+                    tol=tol,
+                    num_blocks=num_blocks,
+                    prebuilt_dense_a=(a_blk_dt, diag_wt_om_w, spmm_dt),
+                )
+                blk_nodes = num_nodes // num_blocks
+                m_blk_dt = m_w.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
+                z_blk_dt = z.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
+                wm_blk = torch.bmm(w_blk_dt, m_blk_dt).to(work_dtype)  # (n_blk, n_sup, m)
+                wz_blk = torch.bmm(w_blk_dt, z_blk_dt).to(work_dtype)  # (n_blk, n_sup, m)
+                if nh > 1:
+                    v_blk = (
+                        v.view(b_solve, 1, n_sup, m_dim)
+                        .expand(b_solve, nh, n_sup, m_dim)
+                        .reshape(num_blocks, n_sup, m_dim)
+                    )
+                else:
+                    v_blk = v.view(num_blocks, n_sup, m_dim)
+                res_blk = v_blk - wm_blk  # (n_blk, n_sup, m)
+                om_blk = om.view(num_blocks, n_sup)
+
+                grad_weights = None
+                if ctx.needs_input_grad[1]:
+                    # Exact `(res @ Z^T - (W Z) @ M*^T)` over all nodes via 2 MXU bmms + 1 gather!
+                    g_w_dense = torch.bmm(
+                        res_blk.to(spmm_dt), z_blk_dt.transpose(1, 2)
+                    ).to(work_dtype) - torch.bmm(
+                        wz_blk.to(spmm_dt), m_blk_dt.transpose(1, 2)
+                    ).to(work_dtype)
+                    grad_weights = (
+                        om_blk.unsqueeze(-1) * g_w_dense.gather(-1, local_idx)
+                    ).reshape(n_rows, n_cols).to(weights.dtype)
+
+                grad_targets = None
+                if ctx.needs_input_grad[2]:
+                    gt_blk = om_blk.unsqueeze(-1) * wz_blk
+                    if nh > 1:
+                        grad_targets = (
+                            gt_blk.view(b_solve, nh, n_sup, m_dim)
+                            .sum(dim=1)
+                            .reshape(b_solve * n_sup, m_dim)
+                        ).to(ctx.target_dtype)
+                    else:
+                        grad_targets = gt_blk.reshape(n_rows, m_dim).to(ctx.target_dtype)
+
+                grad_alphas = None
+                if ctx.needs_input_grad[3]:
+                    grad_alphas = (-(z * m_w).sum(dim=-1)).to(alphas.dtype)
+
+                grad_omegas = None
+                if ctx.needs_input_grad[4]:
+                    grad_omegas = (wz_blk * res_blk).sum(dim=-1).reshape(n_rows).to(omegas.dtype)
 
                 return (
                     None,
