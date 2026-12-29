@@ -1051,8 +1051,16 @@ def sparse_matvec_W(
         gathered = M.index_select(0, flat_idx).view(n_rows, n_cols, m_dim)
         return (gathered * weights.to(M.dtype).unsqueeze(-1)).sum(dim=1)
     row_chunk = max(128, max_elems // max(1, n_cols * m_dim))
-    out = torch.empty((n_rows, m_dim), device=M.device, dtype=M.dtype)
     w_cast = weights.to(M.dtype)
+    if _is_tpu_or_xla(M.device):
+        parts: list[torch.Tensor] = []
+        for s in range(0, n_rows, row_chunk):
+            e = min(n_rows, s + row_chunk)
+            idx_c = indices[s:e]
+            g = M.index_select(0, idx_c.reshape(-1)).view(e - s, n_cols, m_dim)
+            parts.append((g * w_cast[s:e].unsqueeze(-1)).sum(dim=1))
+        return torch.cat(parts, dim=0)
+    out = torch.empty((n_rows, m_dim), device=M.device, dtype=M.dtype)
     for s in range(0, n_rows, row_chunk):
         e = min(n_rows, s + row_chunk)
         idx_c = indices[s:e]
