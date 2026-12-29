@@ -433,7 +433,10 @@ def hash_packed_coords(
         h_id = torch.tensor(head_idx, device=p.device, dtype=torch.int64)
     else:
         h_id = head_idx.to(device=p.device, dtype=torch.int64)
-    h = p ^ (h_id * _HASH_C1)
+    # Mix head index using 31-bit primes before shifting into int64 so TorchInductor/Triton
+    # never emits `int64_literal * int32_loop_index` (which fails Triton's int32 literal check).
+    h_mix = ((h_id * 0x45D9F3B).to(torch.int64) << 17) ^ (h_id * 0x27D4EB2D).to(torch.int64)
+    h = p ^ h_mix
     h = (h ^ (h >> 30)) * _HASH_C2
     h = (h ^ (h >> 27)) * _HASH_C3
     h = h ^ (h >> 31)
