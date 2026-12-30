@@ -1476,9 +1476,20 @@ def _cholesky_enabled(use_cholesky: bool = True) -> bool:
     return os.environ.get("LATTICE_FORCE_PCG", "").strip().lower() not in ("1", "true", "yes")
 
 
-def _select_dense_regime(blk_nodes: int, n_sup: int, *, use_cholesky: bool = True) -> str:
-    """Choose dense-block solver regime: `'cholesky_dual'`, `'cholesky_primal'`, or `'pcg'`."""
-    if _cholesky_enabled(use_cholesky):
+def _select_dense_regime(
+    blk_nodes: int,
+    n_sup: int,
+    *,
+    use_cholesky: bool = True,
+    device: torch.device | None = None,
+) -> str:
+    """Choose dense-block solver regime: `'cholesky_dual'`, `'cholesky_primal'`, or `'pcg'`.
+
+    TorchTPU (`PrivateUse1` / `tpu`) does not implement `aten::linalg_cholesky_ex.L`, so TPU
+    devices automatically stay on strict-FP32 Gram `'pcg'` (preserving SPD exactness, shared
+    `W_head`, and zero-sync MXU `bmm` PCG without invoking unsupported LAPACK ops).
+    """
+    if _cholesky_enabled(use_cholesky) and (device is None or not _is_tpu_or_xla(device)):
         if n_sup <= 256 and n_sup < blk_nodes:
             return "cholesky_dual"
         if blk_nodes <= 1024:
@@ -1732,7 +1743,7 @@ def build_dense_block_system(
         else torch.float32
     )
     eff_spmm_dt = work_dtype if spmm_dtype is None else spmm_dtype
-    mode = _select_dense_regime(blk_nodes, n_sup, use_cholesky=use_cholesky)
+    mode = _select_dense_regime(blk_nodes, n_sup, use_cholesky=use_cholesky, device=weights.device)
 
     if mode == "cholesky_dual":
         local_idx, w_blk_dt, wt_om_dt, _, _ = _build_dense_block_system(
