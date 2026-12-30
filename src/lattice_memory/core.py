@@ -1469,9 +1469,11 @@ def _unique_1d_safe(
     return torch.unique(x, sorted=sorted, return_inverse=return_inverse)
 
 
-def _cholesky_enabled(use_cholesky: bool = True) -> bool:
+def _cholesky_enabled(use_cholesky: bool = True, device: torch.device | None = None) -> bool:
     """Return True when exact direct Cholesky / Dual Woodbury should be used on dense blocks."""
     if not use_cholesky:
+        return False
+    if device is not None and _is_tpu_or_xla(device):
         return False
     return os.environ.get("LATTICE_FORCE_PCG", "").strip().lower() not in ("1", "true", "yes")
 
@@ -1489,7 +1491,7 @@ def _select_dense_regime(
     devices automatically stay on strict-FP32 Gram `'pcg'` (preserving SPD exactness, shared
     `W_head`, and zero-sync MXU `bmm` PCG without invoking unsupported LAPACK ops).
     """
-    if _cholesky_enabled(use_cholesky) and (device is None or not _is_tpu_or_xla(device)):
+    if _cholesky_enabled(use_cholesky, device=device):
         if n_sup <= 256 and n_sup < blk_nodes:
             return "cholesky_dual"
         if blk_nodes <= 1024:
@@ -1609,7 +1611,9 @@ def _can_use_tpu_dense_block(
     w_blks = nh if (w_shared_across_b and n_blk % nh == 0) else n_blk
     if w_blks * n_sup * blk_nodes > 64_000_000:
         return False
-    regime = _select_dense_regime(blk_nodes, n_sup, use_cholesky=use_cholesky)
+    regime = _select_dense_regime(
+        blk_nodes, n_sup, use_cholesky=use_cholesky, device=indices.device
+    )
     sys_elems = n_blk * n_sup * n_sup if regime == "cholesky_dual" else n_blk * blk_nodes * blk_nodes
     return sys_elems <= 32_000_000
 
@@ -2032,7 +2036,7 @@ def solve_pcg_rhs(
         n_blk_d = int(a_blk_in.shape[0])
         blk_nodes_d = int(a_blk_in.shape[1])
         a_blk_f = a_blk_in.to(work_dtype)
-        if _cholesky_enabled(use_cholesky) and blk_nodes_d <= 1024:
+        if _cholesky_enabled(use_cholesky, device=b.device) and blk_nodes_d <= 1024:
             a_reg = 0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))
             a_reg.diagonal(dim1=-2, dim2=-1).add_(a.view(n_blk_d, blk_nodes_d))
             l_chol = _safe_cholesky(a_reg)

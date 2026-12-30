@@ -679,3 +679,48 @@ def test_router_vectorized_sigma_points_and_dedup_parity(
     sup_v = torch.randn(2, 12, cfg.value_dim)
     _ = bank.solve_differentiable_batch(keys.detach(), sup_v, static_deep_buckets=16, stochastic=False)
     assert mu_calls == 1, f"Expected router.mu_proj called ONCE in solve_differentiable_batch, got {mu_calls}"
+
+
+def test_tpu_pcg_solve_multi_rhs_never_calls_cholesky(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On TPU/XLA devices, _pcg_solve_multi_rhs with prebuilt_dense_a MUST stay on strict-FP32 PCG
+    and never invoke torch.linalg.cholesky (unimplemented aten::linalg_cholesky_ex.L on TorchTPU)."""
+    torch.manual_seed(77)
+    n_blk, blk_nodes, m_dim = 2, 12, 4
+    num_nodes = n_blk * blk_nodes
+    x = torch.randn(n_blk, blk_nodes, blk_nodes, dtype=torch.float32)
+    a_blk = torch.bmm(x.transpose(-1, -2), x) * 0.1
+    diag = a_blk.diagonal(dim1=-2, dim2=-1).reshape(num_nodes)
+    alphas = torch.full((num_nodes,), 0.5, dtype=torch.float32)
+    rhs = torch.randn(num_nodes, m_dim, dtype=torch.float32)
+    dummy_idx = torch.zeros((n_blk * 4, 2), dtype=torch.long)
+    dummy_w = torch.zeros((n_blk * 4, 2), dtype=torch.float32)
+    dummy_om = torch.ones((n_blk * 4,), dtype=torch.float32)
+
+    monkeypatch.setattr(lmc, "_is_tpu_or_xla", lambda _dev: True)
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("torch.linalg.cholesky must NOT be called on TPU/XLA!")
+
+    monkeypatch.setattr(torch.linalg, "cholesky", _boom)
+    assert lmc._cholesky_enabled(True, device=rhs.device) is False
+    assert lmc._select_dense_regime(blk_nodes, 8, use_cholesky=True, device=rhs.device) == "pcg"
+
+    sol, stats = lmc.solve_pcg_rhs(
+        dummy_idx,
+        dummy_w,
+        rhs,
+        alphas,
+        dummy_om,
+        num_nodes=num_nodes,
+        steps=32,
+        tol=1e-6,
+        num_blocks=n_blk,
+        prebuilt_dense_a=(a_blk, diag, torch.float32),
+        use_cholesky=True,
+    )
+    ref = torch.linalg.solve(
+        a_blk + torch.diag_embed(alphas.view(n_blk, blk_nodes)),
+        rhs.view(n_blk, blk_nodes, m_dim),
+    ).reshape(num_nodes, m_dim)
+    assert torch.allclose(sol, ref, atol=1e-4, rtol=1e-4)
+    assert stats["rel_residual"] < 1e-4
