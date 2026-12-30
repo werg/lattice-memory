@@ -1069,6 +1069,76 @@ def sparse_matvec_W(
     return out
 
 
+def _reduce_by_spans(
+    weighted: torch.Tensor,
+    spans: list[tuple[int, int]],
+) -> torch.Tensor:
+    """Reduce `(rc, s_total, m_dim)` weighted gathers into `(rc, len(spans), m_dim)`."""
+    rc, s_total, m_dim = weighted.shape
+    n_spans = len(spans)
+    if n_spans == 0:
+        return weighted.new_empty((rc, 0, m_dim))
+    if n_spans == 1 and spans[0] == (0, s_total):
+        return weighted.sum(dim=1, keepdim=True)
+    contiguous = (
+        spans[0][0] == 0
+        and spans[-1][1] == s_total
+        and all(spans[i][1] == spans[i + 1][0] for i in range(n_spans - 1))
+    )
+    if contiguous:
+        widths = [s1 - s0 for s0, s1 in spans]
+        if all(w == widths[0] for w in widths):
+            return weighted.view(rc, n_spans, widths[0], m_dim).sum(dim=2)
+        if n_spans >= 2 and all(w == widths[1] for w in widths[1:]):
+            s_split = spans[0][1]
+            d0 = weighted[:, :s_split, :].sum(dim=1, keepdim=True)
+            d_rest = weighted[:, s_split:, :].view(rc, n_spans - 1, widths[1], m_dim).sum(dim=2)
+            return torch.cat([d0, d_rest], dim=1)
+    return torch.stack([weighted[:, s0:s1, :].sum(dim=1) for s0, s1 in spans], dim=1)
+
+
+def _sparse_matvec_W_by_spans(
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    M: torch.Tensor,
+    spans: list[tuple[int, int]],
+) -> torch.Tensor:
+    """Vectorized per-span `(W_d M)_j = sum_{s in span_d} weights[j, s] * M[indices[j, s]]`.
+
+    Performs ONE packed `index_select` + weighted sum across all spans (e.g. all dyadic depths)
+    with bounded peak memory and static-shape XLA/TPU compatibility (no `torch.unique` or
+    `dynamic_update_slice`). Returns shape `(n_rows, len(spans), m_dim)`.
+    """
+    n_rows, s_total = indices.shape
+    m_dim = M.shape[-1]
+    n_spans = len(spans)
+    if n_rows == 0 or n_spans == 0:
+        return torch.zeros((n_rows, n_spans, m_dim), device=M.device, dtype=M.dtype)
+    max_elems = (
+        2_000_000 if (M.device.type == "cpu" and not _is_tpu_or_xla(M.device)) else 64_000_000
+    )
+    w_cast = weights.to(M.dtype)
+    if n_rows * s_total * m_dim <= max_elems or torch.compiler.is_compiling():
+        gathered = M.index_select(0, indices.reshape(-1)).view(n_rows, s_total, m_dim)
+        return _reduce_by_spans(gathered * w_cast.unsqueeze(-1), spans)
+    row_chunk = max(128, max_elems // max(1, s_total * m_dim))
+    if _is_tpu_or_xla(M.device) or (
+        torch.is_grad_enabled() and (M.requires_grad or weights.requires_grad)
+    ):
+        parts: list[torch.Tensor] = []
+        for s in range(0, n_rows, row_chunk):
+            e = min(n_rows, s + row_chunk)
+            g = M.index_select(0, indices[s:e].reshape(-1)).view(e - s, s_total, m_dim)
+            parts.append(_reduce_by_spans(g * w_cast[s:e].unsqueeze(-1), spans))
+        return torch.cat(parts, dim=0)
+    out = torch.empty((n_rows, n_spans, m_dim), device=M.device, dtype=M.dtype)
+    for s in range(0, n_rows, row_chunk):
+        e = min(n_rows, s + row_chunk)
+        g = M.index_select(0, indices[s:e].reshape(-1)).view(e - s, s_total, m_dim)
+        out[s:e] = _reduce_by_spans(g * w_cast[s:e].unsqueeze(-1), spans)
+    return out
+
+
 def sparse_matvec_WT(
     indices: torch.Tensor,
     weights: torch.Tensor,
@@ -1446,6 +1516,7 @@ def solve_pcg_fp32(
     return_info: bool = False,
     num_blocks: int = 1,
     num_heads: int = 1,
+    prebuilt_dense: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
     """Solve `(W^T Omega W + Lambda_alpha) M* = W^T Omega V` in strict fp32 (or fp64).
 
@@ -1483,19 +1554,33 @@ def solve_pcg_fp32(
     prebuilt: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
     prebuilt_dense_a: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
 
-    if _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
+    if prebuilt_dense is not None:
+        wt_om_dt, a_blk_dt, diag_wt_om_w, spmm_dt = prebuilt_dense
+        n_sup_blk = n_rows // max(1, int(num_blocks))
+        if nh > 1:
+            v_blk = (
+                v.view(b_solve, 1, n_sup_blk, m_dim)
+                .expand(b_solve, nh, n_sup_blk, m_dim)
+                .reshape(num_blocks, n_sup_blk, m_dim)
+            )
+        else:
+            v_blk = v.view(num_blocks, n_sup_blk, m_dim)
+        rhs = torch.bmm(wt_om_dt, v_blk.to(spmm_dt)).to(work_dtype).reshape(num_nodes, m_dim)
+        prebuilt_dense_a = (a_blk_dt, diag_wt_om_w, spmm_dt)
+    elif _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
         spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
         _, _, wt_om_dt, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
             indices, w, om, num_nodes, num_blocks, spmm_dtype=spmm_dt
         )
+        n_sup_blk = n_rows // max(1, int(num_blocks))
         if nh > 1:
             v_blk = (
-                v.view(b_solve, 1, n_sup, m_dim)
-                .expand(b_solve, nh, n_sup, m_dim)
-                .reshape(num_blocks, n_sup, m_dim)
+                v.view(b_solve, 1, n_sup_blk, m_dim)
+                .expand(b_solve, nh, n_sup_blk, m_dim)
+                .reshape(num_blocks, n_sup_blk, m_dim)
             )
         else:
-            v_blk = v.view(num_blocks, n_sup, m_dim)
+            v_blk = v.view(num_blocks, n_sup_blk, m_dim)
         rhs = torch.bmm(wt_om_dt, v_blk.to(spmm_dt)).to(work_dtype).reshape(num_nodes, m_dim)
         prebuilt_dense_a = (a_blk_dt, diag_wt_om_w, spmm_dt)
     elif can_compact_cuda:
@@ -1591,8 +1676,49 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
         tol: float = 1e-5,
         num_blocks: int = 1,
         num_heads: int = 1,
+        prebuilt_w_blk: torch.Tensor | None = None,
+        prebuilt_wt_om: torch.Tensor | None = None,
+        prebuilt_a_blk: torch.Tensor | None = None,
+        prebuilt_diag_wt_om_w: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        work_dtype = (
+            torch.float64
+            if (targets.dtype == torch.float64 or weights.dtype == torch.float64)
+            else torch.float32
+        )
+        saved_w_blk: torch.Tensor | None = None
+        saved_a_blk: torch.Tensor | None = None
+        saved_diag: torch.Tensor | None = None
+        prebuilt_dense: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype] | None = None
+
         with torch.no_grad():
+            if (
+                prebuilt_w_blk is not None
+                and prebuilt_wt_om is not None
+                and prebuilt_a_blk is not None
+                and prebuilt_diag_wt_om_w is not None
+            ):
+                spmm_dt = prebuilt_a_blk.dtype
+                prebuilt_dense = (prebuilt_wt_om, prebuilt_a_blk, prebuilt_diag_wt_om_w, spmm_dt)
+                saved_w_blk = prebuilt_w_blk
+                saved_a_blk = prebuilt_a_blk
+                saved_diag = prebuilt_diag_wt_om_w
+            elif _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
+                m_dim = int(targets.shape[-1])
+                spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
+                _, w_blk_dt, wt_om_dt, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
+                    indices,
+                    weights.to(work_dtype),
+                    omegas.to(work_dtype),
+                    num_nodes,
+                    num_blocks,
+                    spmm_dtype=spmm_dt,
+                )
+                prebuilt_dense = (wt_om_dt, a_blk_dt, diag_wt_om_w, spmm_dt)
+                saved_w_blk = w_blk_dt
+                saved_a_blk = a_blk_dt
+                saved_diag = diag_wt_om_w
+
             m_star = solve_pcg_fp32(
                 indices,
                 weights,
@@ -1604,8 +1730,11 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                 tol=tol,
                 num_blocks=num_blocks,
                 num_heads=num_heads,
+                prebuilt_dense=prebuilt_dense,
             )
             assert isinstance(m_star, torch.Tensor)
+            # Release `wt_om_dt` immediately (not needed by implicit backward).
+            prebuilt_dense = None
         save_targets = (
             targets.to(torch.bfloat16)
             if (targets.dtype == torch.float32 and targets.device.type in ("cuda", "tpu"))
@@ -1616,7 +1745,17 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
             if (targets.dtype != torch.float64 and m_star.device.type in ("cuda", "tpu"))
             else m_star.to(targets.dtype)
         )
-        ctx.save_for_backward(indices, weights, save_targets, alphas, omegas, save_m)
+        ctx.save_for_backward(
+            indices,
+            weights,
+            save_targets,
+            alphas,
+            omegas,
+            save_m,
+            saved_w_blk,
+            saved_a_blk,
+            saved_diag,
+        )
         ctx.target_dtype = targets.dtype
         ctx.num_nodes = int(num_nodes)
         ctx.steps = int(steps)
@@ -1630,7 +1769,17 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
         ctx: Any,
         grad_m_star: torch.Tensor,
     ) -> tuple[torch.Tensor | None, ...]:
-        indices, weights, targets, alphas, omegas, m_star = ctx.saved_tensors
+        (
+            indices,
+            weights,
+            targets,
+            alphas,
+            omegas,
+            m_star,
+            saved_w_blk,
+            saved_a_blk,
+            saved_diag,
+        ) = ctx.saved_tensors
         num_nodes: int = ctx.num_nodes
         steps: int = ctx.steps
         tol: float = ctx.tol
@@ -1677,6 +1826,10 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                         if ctx.needs_input_grad[3]
                         else None,
                         torch.zeros_like(omegas) if ctx.needs_input_grad[4] else None,
+                        None,
+                        None,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -1801,13 +1954,39 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
 
             if _can_use_tpu_dense_block(indices, num_nodes, num_blocks, work_dtype):
-                spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
-                local_idx, w_blk_dt, _, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
-                    indices, w, om, num_nodes, num_blocks, spmm_dtype=spmm_dt
-                )
+                n_sup_blk = n_rows // num_blocks
+                blk_nodes = num_nodes // num_blocks
+                need_gw = ctx.needs_input_grad[1]
+                need_gt = ctx.needs_input_grad[2]
+                need_ga = ctx.needs_input_grad[3]
+                need_gom = ctx.needs_input_grad[4]
+
+                if (
+                    saved_w_blk is not None
+                    and saved_a_blk is not None
+                    and saved_diag is not None
+                ):
+                    w_blk_dt = saved_w_blk
+                    a_blk_dt = saved_a_blk
+                    diag_wt_om_w = saved_diag
+                    spmm_dt = a_blk_dt.dtype
+                    local_idx: torch.Tensor | None = (
+                        indices.view(num_blocks, n_sup_blk, n_cols) % blk_nodes
+                        if need_gw
+                        else None
+                    )
+                else:
+                    spmm_dt = torch.bfloat16 if m_dim >= 256 else torch.float32
+                    local_idx, w_blk_dt, _, a_blk_dt, diag_wt_om_w = _build_dense_block_system(
+                        indices, w, om, num_nodes, num_blocks, spmm_dtype=spmm_dt
+                    )
                 z, _ = solve_pcg_rhs(
                     indices,
                     w,
@@ -1820,24 +1999,28 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                     num_blocks=num_blocks,
                     prebuilt_dense_a=(a_blk_dt, diag_wt_om_w, spmm_dt),
                 )
-                blk_nodes = num_nodes // num_blocks
-                m_blk_dt = m_w.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
-                z_blk_dt = z.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
-                wm_blk = torch.bmm(w_blk_dt, m_blk_dt).to(work_dtype)  # (n_blk, n_sup, m)
-                wz_blk = torch.bmm(w_blk_dt, z_blk_dt).to(work_dtype)  # (n_blk, n_sup, m)
-                if nh > 1:
-                    v_blk = (
-                        v.view(b_solve, 1, n_sup, m_dim)
-                        .expand(b_solve, nh, n_sup, m_dim)
-                        .reshape(num_blocks, n_sup, m_dim)
-                    )
-                else:
-                    v_blk = v.view(num_blocks, n_sup, m_dim)
-                res_blk = v_blk - wm_blk  # (n_blk, n_sup, m)
-                om_blk = om.view(num_blocks, n_sup)
+
+                if need_gw or need_gt or need_gom:
+                    z_blk_dt = z.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
+                    wz_blk = torch.bmm(w_blk_dt, z_blk_dt).to(work_dtype)  # (n_blk, n_sup_blk, m)
+                if need_gw or need_gom:
+                    m_blk_dt = m_w.view(num_blocks, blk_nodes, m_dim).to(spmm_dt)
+                    wm_blk = torch.bmm(w_blk_dt, m_blk_dt).to(work_dtype)  # (n_blk, n_sup_blk, m)
+                    if nh > 1:
+                        v_blk = (
+                            v.view(b_solve, 1, n_sup_blk, m_dim)
+                            .expand(b_solve, nh, n_sup_blk, m_dim)
+                            .reshape(num_blocks, n_sup_blk, m_dim)
+                        )
+                    else:
+                        v_blk = v.view(num_blocks, n_sup_blk, m_dim)
+                    res_blk = v_blk - wm_blk  # (n_blk, n_sup_blk, m)
+                if need_gw or need_gt:
+                    om_blk = om.view(num_blocks, n_sup_blk)
 
                 grad_weights = None
-                if ctx.needs_input_grad[1]:
+                if need_gw:
+                    assert local_idx is not None
                     # Exact `(res @ Z^T - (W Z) @ M*^T)` over all nodes via 2 MXU bmms + 1 gather!
                     g_w_dense = torch.bmm(
                         res_blk.to(spmm_dt), z_blk_dt.transpose(1, 2)
@@ -1849,23 +2032,23 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                     ).reshape(n_rows, n_cols).to(weights.dtype)
 
                 grad_targets = None
-                if ctx.needs_input_grad[2]:
+                if need_gt:
                     gt_blk = om_blk.unsqueeze(-1) * wz_blk
                     if nh > 1:
                         grad_targets = (
-                            gt_blk.view(b_solve, nh, n_sup, m_dim)
+                            gt_blk.view(b_solve, nh, n_sup_blk, m_dim)
                             .sum(dim=1)
-                            .reshape(b_solve * n_sup, m_dim)
+                            .reshape(b_solve * n_sup_blk, m_dim)
                         ).to(ctx.target_dtype)
                     else:
                         grad_targets = gt_blk.reshape(n_rows, m_dim).to(ctx.target_dtype)
 
                 grad_alphas = None
-                if ctx.needs_input_grad[3]:
+                if need_ga:
                     grad_alphas = (-(z * m_w).sum(dim=-1)).to(alphas.dtype)
 
                 grad_omegas = None
-                if ctx.needs_input_grad[4]:
+                if need_gom:
                     grad_omegas = (wz_blk * res_blk).sum(dim=-1).reshape(n_rows).to(omegas.dtype)
 
                 return (
@@ -1874,6 +2057,10 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                     grad_targets,
                     grad_alphas,
                     grad_omegas,
+                    None,
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1957,6 +2144,10 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
             grad_targets,
             grad_alphas,
             grad_omegas,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -4283,6 +4474,24 @@ class DifferentiableLatticeMemory(nn.Module):
         sup_v_shared = sup_v_int.reshape(b_solve * n_sup, m)
         om_flat = om_all.unsqueeze(1).expand(b_solve, n_h, n_sup).reshape(bh * n_sup)
 
+        wt_om_dt: torch.Tensor | None = None
+        prebuilt_w_blk: torch.Tensor | None = None
+        prebuilt_a_blk: torch.Tensor | None = None
+        prebuilt_diag: torch.Tensor | None = None
+        if _can_use_tpu_dense_block(sup_idx_flat, total_nodes, bh, torch.float32):
+            with torch.no_grad():
+                spmm_dt = torch.bfloat16 if m >= 256 else torch.float32
+                _, prebuilt_w_blk, wt_om_dt, prebuilt_a_blk, prebuilt_diag = (
+                    _build_dense_block_system(
+                        sup_idx_flat,
+                        sup_w_flat,
+                        om_flat,
+                        total_nodes,
+                        bh,
+                        spmm_dtype=spmm_dt,
+                    )
+                )
+
         m_star = LatticePCGImplicitSolve.apply(
             sup_idx_flat,
             sup_w_flat,
@@ -4294,7 +4503,12 @@ class DifferentiableLatticeMemory(nn.Module):
             0.0,
             bh,
             n_h,
+            prebuilt_w_blk,
+            wt_om_dt,
+            prebuilt_a_blk,
+            prebuilt_diag,
         )
+        del prebuilt_w_blk, prebuilt_a_blk, prebuilt_diag
         if not torch.is_grad_enabled() and m_star.dtype == torch.float32 and dev.type == "cuda":
             m_star = m_star.to(torch.bfloat16)
 
@@ -4336,6 +4550,32 @@ class DifferentiableLatticeMemory(nn.Module):
                         node_group_mass = sparse_matvec_WT(
                             idx_act, w_act, (om_act * gm_act).unsqueeze(-1), total_nodes
                         )
+            elif wt_om_dt is not None:
+                # Pure-MXU dense block reduction & bmm using `wt_om_dt` (zero `index_add_` on TPU/XLA).
+                node_mass = wt_om_dt.sum(dim=-1, keepdim=True, dtype=torch.float32).reshape(
+                    total_nodes, 1
+                )
+                sig_blk = (
+                    sup_sigs_b.unsqueeze(1)
+                    .expand(b_solve, n_h, n_sup, d_sig)
+                    .reshape(bh, n_sup, d_sig)
+                    .to(wt_om_dt.dtype)
+                )
+                node_sig = torch.bmm(wt_om_dt, sig_blk).to(torch.float32).reshape(
+                    total_nodes, d_sig
+                )
+                node_group_mass = None
+                if support_group_masks is not None:
+                    gm = support_group_masks.to(device=dev, dtype=wt_om_dt.dtype)
+                    gm_blk = (
+                        gm.reshape(b_solve, 1, n_sup, 1)
+                        .expand(b_solve, n_h, n_sup, 1)
+                        .reshape(bh, n_sup, 1)
+                    )
+                    node_group_mass = torch.bmm(wt_om_dt, gm_blk).to(torch.float32).reshape(
+                        total_nodes, 1
+                    )
+                del wt_om_dt
             else:
                 sup_sigs_flat = (
                     sup_sigs_b.unsqueeze(1)
@@ -4424,42 +4664,38 @@ class DifferentiableLatticeMemory(nn.Module):
         )
         qry_w_flat = qry_w_all.permute(0, 2, 1, 3).reshape(b_qry * n_h * n_qry, s_total)
 
-        val_d_list: list[torch.Tensor] = []
-        mass_d_list: list[torch.Tensor] = []
-        sig_d_list: list[torch.Tensor] = []
-        gmass_d_list: list[torch.Tensor] | None = (
-            [] if solved.node_group_mass is not None else None
-        )
-        for s0, s1 in qry_spans:
-            idx_d = qry_idx_flat[:, s0:s1]
-            w_d = qry_w_flat[:, s0:s1]
-            val_d_list.append(
-                sparse_matvec_W(idx_d, w_d, solved.m_star)
-                .view(b_qry, n_h, n_qry, m)
-                .permute(0, 2, 1, 3)
+        n_d = len(qry_spans)
+        if not solved.m_star.requires_grad and solved.m_star.dtype == solved.node_mass.dtype:
+            packed_parts = [solved.m_star, solved.node_mass, solved.node_sig]
+            if solved.node_group_mass is not None:
+                packed_parts.append(solved.node_group_mass)
+            packed_raw = _sparse_matvec_W_by_spans(
+                qry_idx_flat, qry_w_flat, torch.cat(packed_parts, dim=-1), qry_spans
             )
-            mass_d_list.append(
-                sparse_matvec_W(idx_d, w_d, solved.node_mass)
-                .view(b_qry, n_h, n_qry)
-                .permute(0, 2, 1)
+            packed_per_d = packed_raw.view(b_qry, n_h, n_qry, n_d, -1).permute(3, 0, 2, 1, 4)
+            val_per_d = packed_per_d[..., :m]  # (L, B_qry, N_qry, H, m)
+            mass_per_d = packed_per_d[..., m]  # (L, B_qry, N_qry, H)
+            sig_per_d = packed_per_d[..., m + 1 : m + 1 + d_sig]  # (L, B_qry, N_qry, H, d_sig)
+            gmass_per_d = (
+                packed_per_d[..., m + 1 + d_sig] if solved.node_group_mass is not None else None
             )
-            sig_d_list.append(
-                sparse_matvec_W(idx_d, w_d, solved.node_sig)
-                .view(b_qry, n_h, n_qry, d_sig)
-                .permute(0, 2, 1, 3)
+        else:
+            val_raw = _sparse_matvec_W_by_spans(
+                qry_idx_flat, qry_w_flat, solved.m_star, qry_spans
             )
-            if gmass_d_list is not None:
-                assert solved.node_group_mass is not None
-                gmass_d_list.append(
-                    sparse_matvec_W(idx_d, w_d, solved.node_group_mass)
-                    .view(b_qry, n_h, n_qry)
-                    .permute(0, 2, 1)
-                )
-
-        val_per_d = torch.stack(val_d_list, dim=0)  # (L, B_qry, N_qry, H, m)
-        mass_per_d = torch.stack(mass_d_list, dim=0)  # (L, B_qry, N_qry, H)
-        sig_per_d = torch.stack(sig_d_list, dim=0)  # (L, B_qry, N_qry, H, d_sig)
-        gmass_per_d = torch.stack(gmass_d_list, dim=0) if gmass_d_list is not None else None
+            val_per_d = val_raw.view(b_qry, n_h, n_qry, n_d, m).permute(3, 0, 2, 1, 4)
+            aux_parts = [solved.node_mass, solved.node_sig]
+            if solved.node_group_mass is not None:
+                aux_parts.append(solved.node_group_mass)
+            aux_raw = _sparse_matvec_W_by_spans(
+                qry_idx_flat, qry_w_flat, torch.cat(aux_parts, dim=-1), qry_spans
+            )
+            aux_per_d = aux_raw.view(b_qry, n_h, n_qry, n_d, -1).permute(3, 0, 2, 1, 4)
+            mass_per_d = aux_per_d[..., 0]  # (L, B_qry, N_qry, H)
+            sig_per_d = aux_per_d[..., 1 : 1 + d_sig]  # (L, B_qry, N_qry, H, d_sig)
+            gmass_per_d = (
+                aux_per_d[..., 1 + d_sig] if solved.node_group_mass is not None else None
+            )
         return val_per_d, mass_per_d, sig_per_d, gmass_per_d, qry_hpaths
 
     def _finalize_batch_readout(
