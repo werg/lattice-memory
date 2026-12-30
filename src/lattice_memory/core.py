@@ -1227,12 +1227,14 @@ def _build_dense_block_system(
     w_blk = torch.zeros((n_blk, n_sup, blk_nodes), device=dev, dtype=torch.float32)
     w_blk.scatter_add_(-1, local_idx, weights.to(torch.float32).view(n_blk, n_sup, n_cols))
     om_blk = omegas.to(torch.float32).view(n_blk, n_sup, 1)
-    wt_om_f32 = (w_blk * om_blk).transpose(1, 2)  # (n_blk, blk_nodes, n_sup)
+    wt_om_dt = (w_blk * om_blk).transpose(1, 2).to(spmm_dtype)
+    del om_blk
     w_blk_dt = w_blk.to(spmm_dtype)
-    wt_om_dt = wt_om_f32.to(spmm_dtype)
+    del w_blk
     a_blk_f32 = torch.bmm(wt_om_dt, w_blk_dt).to(torch.float32)  # (n_blk, blk_nodes, blk_nodes)
-    diag_wt_om_w = a_blk_f32.diagonal(dim1=-2, dim2=-1).reshape(num_nodes)
+    diag_wt_om_w = a_blk_f32.diagonal(dim1=-2, dim2=-1).reshape(num_nodes).clone()
     a_blk_dt = a_blk_f32.to(spmm_dtype)
+    del a_blk_f32
     return local_idx, w_blk_dt, wt_om_dt, a_blk_dt, diag_wt_om_w
 
 
