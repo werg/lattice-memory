@@ -112,7 +112,7 @@ def test_tpu_dense_block_node_mass_sig_group_mass_parity_and_zero_sparse_wt(
     # TPU dense-block path: must NOT call sparse_matvec_WT, and must build dense system ONCE total
     build_calls = 0
 
-    def _counting_build(*args: object, **kwargs: object) -> tuple[torch.Tensor, ...]:
+    def _counting_build(*args: object, **kwargs: object) -> tuple[torch.Tensor | None, ...]:
         nonlocal build_calls
         build_calls += 1
         return orig_build(*args, **kwargs)  # type: ignore[arg-type]
@@ -397,7 +397,7 @@ def test_implicit_backward_reuses_saved_dense_factors_and_matches_finite_diff(
 
     build_calls = 0
 
-    def _counting_build(*args: object, **kwargs: object) -> tuple[torch.Tensor, ...]:
+    def _counting_build(*args: object, **kwargs: object) -> tuple[torch.Tensor | None, ...]:
         nonlocal build_calls
         build_calls += 1
         return orig_build(*args, **kwargs)  # type: ignore[arg-type]
