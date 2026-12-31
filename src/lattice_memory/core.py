@@ -1,19 +1,20 @@
 """Pure-PyTorch Shared-Parameter Multi-Path Graded Lattice Memory (v4).
 
-Core architecture (zero bolted-on workarounds):
+Zero bolted-on workarounds:
 - ONE shared k-dimensional graded simplex lattice L = N_0^k (d(x) = sum_i x_i)
-  with wide dyadic depths (default k=4, D=(8, 16, 32, 64, 128) -> widths
-  165 -> 969 -> 6,545 -> 47,905 -> 366,145, strictly polynomial O(d^{k-1})).
+  with wide polynomial dyadic depths (default k=4, D=(8, 16, 32, 64, 128) -> widths
+  165 -> 969 -> 6,545 -> 47,905 -> 366,145; total 421,729 exact nodes = 863 MB bf16 /
+  432 MB int8 at m=1024).
+- ZERO spatial hashing, ZERO hash collisions: every depth is stored as a contiguous
+  dense parameter array indexed algebraically by exact ``combinatorial_rank`` (supporting
+  ``float32``, ``bfloat16``, ``float16``, and ``int8`` per-row quantized storage).
 - True parameter sharing & path superposition: a one-shot router maps each key h
   to P points p^{(1)}..p^{(P)} on the same (k-1)-simplex. All P paths read from and
-  write into the EXACT SAME shared lattice nodes (mass, value) with zero stored keys
-  and zero cosine checks.
+  write into the EXACT SAME shared lattice nodes (only ``mass`` and ``val_sum`` — zero
+  stored keys, zero cosine checks, zero conflict scalars, zero overflow cache).
 - Exact Kuhn barycentric triangulation in strict fp32 (zero bf16 coordinate distortion).
-- Hybrid storage: shallow depths (d <= dense_max_depth) use exact algebraic combinatorial
-  ranking in contiguous dense arrays; deeper depths use fixed-size deterministic spatial
-  hash tables (identical static-shape tensor ops on TPU XLA, GPU, CPU, C++, WASM).
-- Single-pass top-down residual writes (online accumulation & differentiable autograd)
-  with gentle per-depth staleness decay and exact blank-memory abstention (mass == 0 -> 0).
+- Single-pass top-down residual writes (both online and differentiable autograd) with
+  identical static-shape tensor ops on TPU XLA, GPU, CPU, C++, and WASM.
 """
 
 from __future__ import annotations
@@ -43,9 +44,6 @@ __all__ = [
     "combinatorial_rank",
     "combinatorial_unrank",
     "kuhn_barycentric_triangulate",
-    "pack_lattice_coords",
-    "unpack_lattice_coords",
-    "hash_packed_coords",
     "promote_delta_into",
 ]
 
@@ -84,10 +82,7 @@ def level_cardinality(d: int, k: int) -> int:
 
 
 def combinatorial_rank(coords: torch.Tensor, d: int, binom_table: torch.Tensor | None = None) -> torch.Tensor:
-    """Bijective algebraic rank of integer simplex coordinates x in N_0^k with sum(x) = d.
-
-    Maps each x in L_d uniquely into [0, binom(d + k - 1, k - 1) - 1] with zero hashing.
-    """
+    """Bijective algebraic rank of integer simplex coordinates x in N_0^k with sum(x) = d."""
     k = coords.shape[-1]
     if k <= 1 or d == 0:
         return torch.zeros(coords.shape[:-1], dtype=torch.int64, device=coords.device)
@@ -132,46 +127,11 @@ def combinatorial_unrank(
     return coords.reshape(*shape, k)
 
 
-def pack_lattice_coords(coords: torch.Tensor, bits_per_coord: int = 10) -> torch.Tensor:
-    """Bit-pack k non-negative integer coordinates into one int64 key (supports d < 2^bits)."""
-    k = coords.shape[-1]
-    packed = torch.zeros(coords.shape[:-1], dtype=torch.int64, device=coords.device)
-    c = coords.to(torch.int64)
-    for i in range(k):
-        packed = packed | (c[..., i] << (i * bits_per_coord))
-    return packed
-
-
-def unpack_lattice_coords(packed: torch.Tensor, k: int, bits_per_coord: int = 10) -> torch.Tensor:
-    """Unpack bit-packed int64 coordinates back into (..., k) int64 tensor."""
-    mask = (1 << bits_per_coord) - 1
-    return torch.stack([((packed >> (i * bits_per_coord)) & mask) for i in range(k)], dim=-1)
-
-
-def hash_packed_coords(packed: torch.Tensor, table_size: int, depth: int = 0) -> torch.Tensor:
-    """Deterministic splitmix64 spatial hash into [0, table_size - 1]."""
-    x = packed.to(torch.int64) ^ (int(depth) * 0x9E3779B1)
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
-    x = x ^ (x >> 31)
-    if table_size > 0 and (table_size & (table_size - 1)) == 0:
-        return x & (table_size - 1)
-    return torch.remainder(x & 0x7FFFFFFFFFFFFFFF, int(table_size))
-
-
 def kuhn_barycentric_triangulate(p: torch.Tensor, d: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact order-simplex Kuhn barycentric triangulation on L_d in strict fp32.
 
-    Every returned vertex satisfies ``v >= 0`` and ``sum(v) == d``, and the barycentric
-    weights satisfy ``w >= 0``, ``sum(w) == 1``, and ``sum_m w_m * v_m == d * p`` identically.
-
-    Args:
-        p: (..., k) points on the (k-1)-simplex.
-        d: positive integer lattice depth.
-
-    Returns:
-        vertices: (..., k, k) int64 lattice coordinates on L_d.
-        weights:  (..., k) float32 barycentric weights (differentiable w.r.t. p).
+    Guarantees ``v >= 0``, ``sum(v) == d``, ``w >= 0``, ``sum(w) == 1``, and
+    ``sum_m w_m * v_m == d * p`` identically across the entire closed simplex.
     """
     with _disable_autocast(p.device):
         p32 = p.float()
@@ -189,13 +149,11 @@ def kuhn_barycentric_triangulate(p: torch.Tensor, d: int) -> tuple[torch.Tensor,
         p_sum = p32.sum(dim=-1, keepdim=True).clamp(min=1e-7)
         u = (p32 / p_sum) * float(d)
 
-        # Cumulative order-simplex coordinates 0 <= y_0 <= ... <= y_{k-2} <= d
         y = torch.cumsum(u[..., :-1], dim=-1).clamp(0.0, float(d))
         y_floor = torch.floor(y).to(torch.int64).clamp(0, int(d))
         y_frac = (y - y_floor.float()).clamp(0.0, 1.0)
 
-        # Break ties by larger coordinate index first (reverse -> stable descending sort -> unreverse)
-        # so y_0 <= y_1 <= ... <= y_{k-2} holds identically on exact grid boundaries too!
+        # Break ties by larger coordinate index first so y_0 <= y_1 <= ... <= y_{k-2} holds everywhere
         y_frac_rev = torch.flip(y_frac, dims=[-1])
         ord_rev = torch.argsort(y_frac_rev, dim=-1, descending=True, stable=True)
         ord_y = (k - 2) - ord_rev
@@ -218,22 +176,28 @@ def kuhn_barycentric_triangulate(p: torch.Tensor, d: int) -> tuple[torch.Tensor,
         return vertices, weights
 
 
+def _quantize_int8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x32 = x.float()
+    max_abs = x32.abs().amax(dim=-1).clamp(min=1e-8)
+    scale = (max_abs / 127.0).to(torch.float32)
+    q = torch.round(x32 / scale.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return q, scale
+
+
 @dataclass
 class LatticeConfig:
     """Configuration for the Shared-Parameter Multi-Path Graded Lattice Memory (v4)."""
 
     key_dim: int = 128
     value_dim: int = 1024
-    simplex_dim: int = 4  # k: 4 vertices per Kuhn simplex -> polynomial O(d^{k-1}) width growth
+    simplex_dim: int = 4  # k: 4 vertices per Kuhn simplex -> polynomial O(d^{k-1}) growth
     num_paths: int = 8  # P: superposed paths sharing ONE unified graded lattice
     dyadic_depths: tuple[int, ...] = (8, 16, 32, 64, 128)  # 165 -> 969 -> 6,545 -> 47,905 -> 366,145
-    dense_max_depth: int = 64  # d <= 64 exact dense combinatorial rank; d > 64 spatial hash
-    deep_table_size: int = 262_144  # shared table capacity per deep hashed depth (power of 2)
     alpha: float = 0.05  # occupancy prior: occ = mass / (mass + alpha); exact 0 on blank slots
     level_decays: tuple[float, ...] | None = None  # gentle per-depth staleness decay during online writes
     router_hidden_dim: int = 256
     router_temp: float = 1.0
-    dtype: str = "float32"  # storage dtype for val_sum ("float32" | "bfloat16" | "float16"); mass always fp32
+    dtype: str = "bfloat16"  # parameter table storage: "float32" | "bfloat16" | "float16" | "int8"
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -242,8 +206,6 @@ class LatticeConfig:
         self.simplex_dim = int(self.simplex_dim)
         self.num_paths = int(self.num_paths)
         self.dyadic_depths = tuple(sorted(set(int(d) for d in self.dyadic_depths)))
-        self.dense_max_depth = int(self.dense_max_depth)
-        self.deep_table_size = int(self.deep_table_size)
         n_lvl = len(self.dyadic_depths)
         if self.level_decays is None:
             if n_lvl == 1:
@@ -257,6 +219,10 @@ class LatticeConfig:
             if len(self.level_decays) != n_lvl:
                 raise ValueError(f"level_decays length ({len(self.level_decays)}) must match dyadic_depths ({n_lvl})")
 
+    @property
+    def is_int8(self) -> bool:
+        return self.dtype.lower() == "int8"
+
     def storage_dtype(self) -> torch.dtype:
         return {
             "float32": torch.float32,
@@ -265,16 +231,11 @@ class LatticeConfig:
             "bf16": torch.bfloat16,
             "float16": torch.float16,
             "fp16": torch.float16,
+            "int8": torch.int8,
         }[self.dtype.lower()]
 
     def level_table_size(self, depth: int) -> int:
-        exact = level_cardinality(depth, self.simplex_dim)
-        if depth <= self.dense_max_depth or exact <= self.deep_table_size:
-            return exact
-        return self.deep_table_size
-
-    def is_dense_level(self, depth: int) -> bool:
-        return depth <= self.dense_max_depth or level_cardinality(depth, self.simplex_dim) <= self.deep_table_size
+        return level_cardinality(depth, self.simplex_dim)
 
     def total_slots(self) -> int:
         return sum(self.level_table_size(d) for d in self.dyadic_depths)
@@ -286,8 +247,6 @@ class LatticeConfig:
             "simplex_dim": self.simplex_dim,
             "num_paths": self.num_paths,
             "dyadic_depths": list(self.dyadic_depths),
-            "dense_max_depth": self.dense_max_depth,
-            "deep_table_size": self.deep_table_size,
             "alpha": self.alpha,
             "level_decays": list(self.level_decays or ()),
             "router_hidden_dim": self.router_hidden_dim,
@@ -387,18 +346,19 @@ class LatticeReadout:
 
 @dataclass
 class LatticeMemoryState:
-    """Functional snapshot of one shared graded lattice's level tables (only mass + val_sum)."""
+    """Functional snapshot of one shared graded lattice's exact dense parameter tables."""
 
     masses: tuple[torch.Tensor, ...]  # each (C_l,) float32
-    val_sums: tuple[torch.Tensor, ...]  # each (C_l, value_dim)
-    hashed_coords: tuple[torch.Tensor | None, ...] = ()  # packed coords for hashed deep levels only
+    val_sums: tuple[torch.Tensor, ...]  # each (C_l, value_dim) float32/bf16/fp16/int8
+    val_scales: tuple[torch.Tensor | None, ...] = ()  # optional (C_l,) float32 per-row scales when int8
 
 
 class DifferentiableLatticeMemory(nn.Module):
     """Shared-Parameter Multi-Path Graded Lattice Memory (v4).
 
-    Every node stores ONLY ``(mass, val_sum)`` — no stored keys, no cosine check, no conflict
-    scalars, no overflow cache. All P paths superpose on the exact same shared lattice nodes.
+    Every depth d is an exact contiguous dense parameter table of size ``binom(d+k-1, k-1)``
+    storing ONLY ``(mass, val_sum)`` (optionally bf16/fp16/int8 quantized). Zero hashing,
+    zero hash collisions, zero stored keys, zero cosine checks.
     """
 
     def __init__(self, config: LatticeConfig | None = None, *, router: SharedSimplexRouter | None = None) -> None:
@@ -410,17 +370,17 @@ class DifferentiableLatticeMemory(nn.Module):
         self.storage_dtype = self.config.storage_dtype()
 
         self.level_logits = nn.Parameter(torch.zeros(self.num_levels, dtype=torch.float32))
-        self.register_buffer("_binom", build_binomial_table(), persistent=False)
+        max_n = max(self.depths[-1] + self.config.simplex_dim + 4, _MAX_COMB_N)
+        self.register_buffer("_binom", build_binomial_table(max_n=max_n), persistent=False)
 
         self.table_sizes: tuple[int, ...] = tuple(self.config.level_table_size(d) for d in self.depths)
-        self.is_dense: tuple[bool, ...] = tuple(self.config.is_dense_level(d) for d in self.depths)
         for lvl, size in enumerate(self.table_sizes):
             self.register_buffer(f"mass_{lvl}", torch.zeros(size, dtype=torch.float32))
             self.register_buffer(f"val_sum_{lvl}", torch.zeros((size, self.config.value_dim), dtype=self.storage_dtype))
-            if not self.is_dense[lvl]:
-                self.register_buffer(f"coords_{lvl}", torch.full((size,), -1, dtype=torch.int64))
+            if self.config.is_int8:
+                self.register_buffer(f"val_scale_{lvl}", torch.ones(size, dtype=torch.float32))
             else:
-                self.register_buffer(f"coords_{lvl}", torch.empty(0, dtype=torch.int64), persistent=False)
+                self.register_buffer(f"val_scale_{lvl}", torch.empty(0, dtype=torch.float32), persistent=False)
 
     def mass_table(self, lvl: int) -> torch.Tensor:
         return getattr(self, f"mass_{lvl}")
@@ -428,8 +388,16 @@ class DifferentiableLatticeMemory(nn.Module):
     def val_sum_table(self, lvl: int) -> torch.Tensor:
         return getattr(self, f"val_sum_{lvl}")
 
-    def coords_table(self, lvl: int) -> torch.Tensor:
-        return getattr(self, f"coords_{lvl}")
+    def val_scale_table(self, lvl: int) -> torch.Tensor | None:
+        return getattr(self, f"val_scale_{lvl}") if self.config.is_int8 else None
+
+    def val_sum_fp32(self, lvl: int) -> torch.Tensor:
+        raw = self.val_sum_table(lvl)
+        if self.config.is_int8:
+            sc = self.val_scale_table(lvl)
+            assert sc is not None
+            return raw.float() * sc.float().unsqueeze(-1)
+        return raw.float()
 
     def level_scales(self) -> torch.Tensor:
         return 1.0 + 0.5 * torch.tanh(self.level_logits.float())
@@ -438,19 +406,16 @@ class DifferentiableLatticeMemory(nn.Module):
         return LatticeMemoryState(
             masses=tuple(self.mass_table(i) for i in range(self.num_levels)),
             val_sums=tuple(self.val_sum_table(i) for i in range(self.num_levels)),
-            hashed_coords=tuple(None if self.is_dense[i] else self.coords_table(i) for i in range(self.num_levels)),
+            val_scales=tuple(self.val_scale_table(i) for i in range(self.num_levels)),
         )
 
     def blank_state(self, device: torch.device | None = None, dtype: torch.dtype | None = None) -> LatticeMemoryState:
         dev = device or self.mass_table(0).device
-        dt = dtype or self.storage_dtype
+        dt = dtype or (torch.float32 if self.config.is_int8 else self.storage_dtype)
         return LatticeMemoryState(
             masses=tuple(torch.zeros(s, dtype=torch.float32, device=dev) for s in self.table_sizes),
             val_sums=tuple(torch.zeros((s, self.config.value_dim), dtype=dt, device=dev) for s in self.table_sizes),
-            hashed_coords=tuple(
-                None if self.is_dense[i] else torch.full((self.table_sizes[i],), -1, dtype=torch.int64, device=dev)
-                for i in range(self.num_levels)
-            ),
+            val_scales=tuple(None for _ in range(self.num_levels)),
         )
 
     @torch.no_grad()
@@ -458,16 +423,29 @@ class DifferentiableLatticeMemory(nn.Module):
         for lvl in range(self.num_levels):
             self.mass_table(lvl).zero_()
             self.val_sum_table(lvl).zero_()
-            if not self.is_dense[lvl]:
-                self.coords_table(lvl).fill_(-1)
+            if self.config.is_int8:
+                sc = self.val_scale_table(lvl)
+                assert sc is not None
+                sc.fill_(1.0)
 
     @torch.no_grad()
     def load_memory_state(self, state: LatticeMemoryState) -> None:
         for lvl in range(self.num_levels):
             self.mass_table(lvl).copy_(state.masses[lvl].to(dtype=torch.float32))
-            self.val_sum_table(lvl).copy_(state.val_sums[lvl].to(dtype=self.storage_dtype))
-            if not self.is_dense[lvl] and lvl < len(state.hashed_coords) and state.hashed_coords[lvl] is not None:
-                self.coords_table(lvl).copy_(state.hashed_coords[lvl].to(dtype=torch.int64))
+            src_v = state.val_sums[lvl]
+            src_sc = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+            if src_v.dtype == torch.int8 and src_sc is not None:
+                v32 = src_v.float() * src_sc.float().unsqueeze(-1)
+            else:
+                v32 = src_v.float()
+            if self.config.is_int8:
+                q, sc = _quantize_int8_rows(v32)
+                self.val_sum_table(lvl).copy_(q)
+                sc_dst = self.val_scale_table(lvl)
+                assert sc_dst is not None
+                sc_dst.copy_(sc)
+            else:
+                self.val_sum_table(lvl).copy_(v32.to(dtype=self.storage_dtype))
 
     def clone_detached(self) -> DifferentiableLatticeMemory:
         copy_mem = DifferentiableLatticeMemory(self.config)
@@ -475,12 +453,8 @@ class DifferentiableLatticeMemory(nn.Module):
         copy_mem.load_state_dict(self.state_dict())
         return copy_mem
 
-    def _level_indices(self, vertices: torch.Tensor, lvl: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-        d = self.depths[lvl]
-        if self.is_dense[lvl]:
-            return combinatorial_rank(vertices, d, self._binom), None
-        packed = pack_lattice_coords(vertices)
-        return hash_packed_coords(packed, self.table_sizes[lvl], depth=d), packed
+    def _level_indices(self, vertices: torch.Tensor, lvl: int) -> torch.Tensor:
+        return combinatorial_rank(vertices, self.depths[lvl], self._binom)
 
     def _read_level_from_state(
         self,
@@ -493,7 +467,12 @@ class DifferentiableLatticeMemory(nn.Module):
         N, P, k = slot_idx.shape
         flat_idx = slot_idx.reshape(-1)
         mass = state.masses[lvl][flat_idx].reshape(N, P, k)
-        val_sum = state.val_sums[lvl][flat_idx].reshape(N, P, k, self.config.value_dim).float()
+        raw_vs = state.val_sums[lvl][flat_idx]
+        sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+        if raw_vs.dtype == torch.int8 and sc_tbl is not None:
+            val_sum = (raw_vs.float() * sc_tbl[flat_idx].float().unsqueeze(-1)).reshape(N, P, k, self.config.value_dim)
+        else:
+            val_sum = raw_vs.reshape(N, P, k, self.config.value_dim).float()
 
         # Exact blank abstention: mass == 0 -> occ == 0.0 identically
         occ = mass / (mass + float(self.config.alpha))
@@ -502,10 +481,8 @@ class DifferentiableLatticeMemory(nn.Module):
         eff_w = (bary_w * occ) / float(P)
         level_val = torch.einsum("npk,npkm->nm", eff_w, val_mean) * self.level_scales()[lvl]
 
-        # Per-path occupancy & smooth multi-path consensus (high only when all P paths hit evidence)
         path_occ = (bary_w * occ).sum(dim=-1)  # (N, P)
-        mean_occ = path_occ.mean(dim=-1)  # (N,)
-        # Power-mean consensus: exact 0 if all paths empty, strongly rewards multi-path agreement
+        mean_occ = path_occ.mean(dim=-1)
         path_consensus = (path_occ.clamp(min=0.0).sqrt().mean(dim=-1)) ** 2
         return level_val, mean_occ, path_consensus
 
@@ -532,7 +509,7 @@ class DifferentiableLatticeMemory(nn.Module):
 
             for lvl, d in enumerate(self.depths):
                 verts, bary_w = kuhn_barycentric_triangulate(paths, d)
-                slot_idx, _ = self._level_indices(verts, lvl)
+                slot_idx = self._level_indices(verts, lvl)
                 lv, lo, lc = self._read_level_from_state(lvl, slot_idx, bary_w, st)
                 total_val = total_val + lv
                 occ_acc = occ_acc + lo
@@ -565,7 +542,7 @@ class DifferentiableLatticeMemory(nn.Module):
         apply_decay: bool = False,
         differentiable: bool = True,
     ) -> LatticeMemoryState:
-        """Single-pass top-down residual write into the shared lattice (static-shape scatter_add)."""
+        """Single-pass top-down residual write into exact dense shared tables (static-shape scatter_add)."""
         flat_k = keys.reshape(-1, self.config.key_dim)
         flat_v = values.reshape(-1, self.config.value_dim)
         N = flat_k.shape[0]
@@ -587,16 +564,20 @@ class DifferentiableLatticeMemory(nn.Module):
 
             new_masses: list[torch.Tensor] = []
             new_val_sums: list[torch.Tensor] = []
-            new_coords: list[torch.Tensor | None] = []
+            new_scales: list[torch.Tensor | None] = []
 
             for lvl, d in enumerate(self.depths):
                 verts, bary_w = kuhn_barycentric_triangulate(paths, d)
-                slot_idx, packed = self._level_indices(verts, lvl)
+                slot_idx = self._level_indices(verts, lvl)
                 size = self.table_sizes[lvl]
                 decay = float(self.config.level_decays[lvl]) if apply_decay else 1.0
 
                 m_old = base.masses[lvl].float() * decay
-                vs_old = base.val_sums[lvl].float() * decay
+                base_sc = base.val_scales[lvl] if lvl < len(base.val_scales) else None
+                if base.val_sums[lvl].dtype == torch.int8 and base_sc is not None:
+                    vs_old = base.val_sums[lvl].float() * base_sc.float().unsqueeze(-1) * decay
+                else:
+                    vs_old = base.val_sums[lvl].float() * decay
 
                 touch_w = bary_w * w_sample[:, None, None]
                 flat_idx = slot_idx.reshape(-1)
@@ -611,31 +592,25 @@ class DifferentiableLatticeMemory(nn.Module):
                 m_new = m_old + dm
                 vs_new = vs_old + dvs
 
-                if not self.is_dense[lvl]:
-                    c_old = (
-                        base.hashed_coords[lvl].clone()
-                        if (lvl < len(base.hashed_coords) and base.hashed_coords[lvl] is not None)
-                        else torch.full((size,), -1, dtype=torch.int64, device=flat_k.device)
-                    )
-                    if packed is not None:
-                        with torch.no_grad():
-                            c_old.index_copy_(0, flat_idx, packed.reshape(-1))
-                    new_coords.append(c_old)
+                if not differentiable and self.config.is_int8:
+                    q, sc = _quantize_int8_rows(vs_new)
+                    new_masses.append(m_new)
+                    new_val_sums.append(q)
+                    new_scales.append(sc)
                 else:
-                    new_coords.append(None)
-
-                out_dt = torch.float32 if differentiable else self.storage_dtype
-                new_masses.append(m_new)
-                new_val_sums.append(vs_new.to(out_dt))
+                    out_dt = torch.float32 if differentiable else self.storage_dtype
+                    new_masses.append(m_new)
+                    new_val_sums.append(vs_new.to(out_dt))
+                    new_scales.append(None)
 
                 lvl_state = LatticeMemoryState(
-                    masses=tuple(new_masses), val_sums=tuple(new_val_sums), hashed_coords=tuple(new_coords)
+                    masses=tuple(new_masses), val_sums=tuple(new_val_sums), val_scales=tuple(new_scales)
                 )
                 pred_l, _, _ = self._read_level_from_state(lvl, slot_idx, bary_w, lvl_state)
                 residual = residual - pred_l
 
         return LatticeMemoryState(
-            masses=tuple(new_masses), val_sums=tuple(new_val_sums), hashed_coords=tuple(new_coords)
+            masses=tuple(new_masses), val_sums=tuple(new_val_sums), val_scales=tuple(new_scales)
         )
 
     @torch.no_grad()
@@ -676,7 +651,12 @@ class DifferentiableLatticeMemory(nn.Module):
         for lvl, dec in enumerate(factors):
             if dec < 1.0:
                 self.mass_table(lvl).mul_(float(dec))
-                self.val_sum_table(lvl).mul_(float(dec))
+                if self.config.is_int8:
+                    sc = self.val_scale_table(lvl)
+                    assert sc is not None
+                    sc.mul_(float(dec))
+                else:
+                    self.val_sum_table(lvl).mul_(float(dec))
 
     def active_slot_counts(self, eps: float = 1e-6) -> dict[int, int]:
         return {d: int((self.mass_table(i) > eps).sum().item()) for i, d in enumerate(self.depths)}
@@ -698,6 +678,7 @@ class DifferentiableLatticeMemory(nn.Module):
             "num_paths": self.config.num_paths,
             "depths": list(self.depths),
             "table_sizes": list(self.table_sizes),
+            "dtype": self.config.dtype,
             "active_slots_by_depth": counts,
             "load_factors_by_depth": loads,
             "total_slots": total_slots,

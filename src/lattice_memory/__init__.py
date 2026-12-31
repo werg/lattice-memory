@@ -28,15 +28,13 @@ from lattice_memory.core import (
     build_binomial_table,
     combinatorial_rank,
     combinatorial_unrank,
-    hash_packed_coords,
     kuhn_barycentric_triangulate,
     level_cardinality,
-    pack_lattice_coords,
     promote_delta_into,
-    unpack_lattice_coords,
 )
 from lattice_memory.merger import (
     MergeDiagnostics,
+    ResidualLatticeMerger,
     merge_many,
     merge_mass_weighted,
     merge_memories,
