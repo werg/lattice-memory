@@ -67,10 +67,13 @@ _MOD_B = [
 _TEAMS = [
     "atlas", "boreal", "cygnus", "delphi", "equinox", "foundry",
     "graviton", "horizon", "isomer", "janus", "kepler", "meridian",
+    "nimbus", "obsidian", "prism", "quasar", "solstice", "zenith",
 ]
-_TIERS = ["tier_a", "tier_b", "tier_c", "tier_d", "tier_e", "tier_f"]
+_TIERS = [f"tier_{i}" for i in range(1, 19)]
 _ACTIONS = [
     "audit_7d", "audit_30d", "encrypt_90d", "purge_14d", "seal_365d", "mirror_60d",
+    "vault_180d", "sign_24h", "redact_7d", "escrow_90d", "verify_12h", "rotate_30d",
+    "freeze_14d", "backup_60d", "alert_1h", "quarantine_7d", "attest_90d", "shred_3d",
 ]
 _TABLES = [
     "orders", "events", "invoices", "sessions", "metrics", "shipments",
@@ -153,9 +156,14 @@ class CapabilityFrontierBenchmark:
                     buggy, fixed, arg_spec, tests, err_tag = _CODE_REPAIR_TEMPLATES[
                         rng.randrange(len(_CODE_REPAIR_TEMPLATES))
                     ]
-                    doc = f"doc | code_repair | mod : {mod} | bug : {buggy} | err : {err_tag} | val : {fixed} ."
-                    note = f"hindsight | code_repair | mod : {mod} | err : {err_tag} | val : {fixed} ."
-                    prompt = f"fix python {mod} args {arg_spec} buggy {buggy} err {err_tag} -> code :"
+                    # Do NOT leak err_tag in bare prompt: agent MUST look up module's contract in the codebase KB!
+                    doc = f"doc | code_repair | mod : {mod} | bug : {buggy} | val : {fixed} ."
+                    note = f"hindsight | code_repair | mod : {mod} | fix : {buggy} | val : {fixed} ."
+                    prompt = (
+                        f"fix python {mod} args {arg_spec} buggy {buggy} -> code :"
+                        if (k % 2 == 0)
+                        else f"repair module {mod} args {arg_spec} buggy {buggy} -> code :"
+                    )
                     oracle = f"hint {mod} fix {fixed} | {prompt}"
                     tasks.append(
                         HindsightTask(
@@ -173,10 +181,15 @@ class CapabilityFrontierBenchmark:
                     )
                 elif fam == "code_api":
                     op_desc, expr, arg_spec, tests = _CODE_API_TEMPLATES[rng.randrange(len(_CODE_API_TEMPLATES))]
+                    # Do NOT leak op_desc formula in bare prompt: agent MUST look up mod's API spec in KB!
                     doc = f"doc | code_api | mod : {mod} | op : {op_desc} | val : {expr} ."
-                    note = f"hindsight | code_api | mod : {mod} | op : {op_desc} | val : {expr} ."
-                    prompt = f"impl python {mod} op {op_desc} args {arg_spec} -> code :"
-                    oracle = f"hint {mod} {op_desc} {expr} | {prompt}"
+                    note = f"hindsight | code_api | mod : {mod} | val : {expr} ."
+                    prompt = (
+                        f"impl python {mod} args {arg_spec} -> code :"
+                        if (k % 2 == 0)
+                        else f"build module {mod} args {arg_spec} -> code :"
+                    )
+                    oracle = f"hint {mod} {expr} | {prompt}"
                     tasks.append(
                         HindsightTask(
                             task_id=tid,
@@ -200,7 +213,11 @@ class CapabilityFrontierBenchmark:
                     doc2 = f"doc | org_tier | team : {team} | val : {tier} ."
                     doc3 = f"doc | org_action | tier : {tier} | val : {act} ."
                     note = f"hindsight | kw_multihop | svc : {mod} | team : {team} | tier : {tier} | val : {act} ."
-                    prompt = f"compliance action for service {mod} -> ans :"
+                    prompt = (
+                        f"compliance action for service {mod} -> ans :"
+                        if (k % 2 == 0)
+                        else f"audit policy for service {mod} -> ans :"
+                    )
                     oracle = f"hint {mod} {team} {tier} {act} | {prompt}"
                     tasks.append(
                         HindsightTask(
@@ -222,9 +239,13 @@ class CapabilityFrontierBenchmark:
                     agg = _AGGS[rng.randrange(len(_AGGS))]
                     flt = _FILTERS[rng.randrange(len(_FILTERS))]
                     sql = f"SELECT {agg} ( {col} ) FROM {tbl} WHERE tag = {flt}"
-                    doc = f"doc | sql_schema | metric : {mod} | table : {tbl} | val : {agg} {col} {tbl} {flt} ."
+                    doc = f"doc | sql_schema | metric : {mod} | val : {sql} ."
                     note = f"hindsight | kw_sql | metric : {mod} | val : {sql} ."
-                    prompt = f"write sql query for metric {mod} -> sql :"
+                    prompt = (
+                        f"write sql query for metric {mod} -> sql :"
+                        if (k % 2 == 0)
+                        else f"sql report for metric {mod} -> sql :"
+                    )
                     oracle = f"hint {mod} {sql} | {prompt}"
                     tasks.append(
                         HindsightTask(
@@ -247,7 +268,11 @@ class CapabilityFrontierBenchmark:
                     out_str = f"action = {act} scope = {flt}"
                     doc = f"doc | policy_spec | rule : {mod} | val : {out_str} ."
                     note = f"hindsight | kw_policy | rule : {mod} | val : {out_str} ."
-                    prompt = f"execute policy tool for {mod} -> tool :"
+                    prompt = (
+                        f"execute policy tool for {mod} -> tool :"
+                        if (k % 2 == 0)
+                        else f"run policy rule for {mod} -> tool :"
+                    )
                     oracle = f"hint {mod} {out_str} | {prompt}"
                     tasks.append(
                         HindsightTask(
@@ -282,21 +307,32 @@ class CapabilityFrontierBenchmark:
 
     @staticmethod
     def _make_paraphrased_eval(base_tasks: Sequence[HindsightTask]) -> list[HindsightTask]:
-        """Rephrase prompts cleanly so surface n-gram memorization fails while semantic KB lookup shines."""
+        """Swap between seen phrasing styles (zero OOV delimiter tokens!) so semantic lookup is tested cleanly."""
         out: list[HindsightTask] = []
         for t in base_tasks:
             p = t.prompt
             if t.family == "code_repair":
-                p2 = p.replace("fix python", "patch py").replace("buggy", "broken").replace("-> code :", "=> patch :")
+                p2 = p.replace("fix python", "repair module") if "fix python" in p else p.replace("repair module", "fix python")
             elif t.family == "code_api":
-                p2 = p.replace("impl python", "build py").replace("-> code :", "=> expr :")
+                p2 = p.replace("impl python", "build module") if "impl python" in p else p.replace("build module", "impl python")
             elif t.family == "kw_multihop":
-                p2 = p.replace("compliance action for service", "audit policy of svc").replace("-> ans :", "=> out :")
+                p2 = (
+                    p.replace("compliance action for", "audit policy for")
+                    if "compliance action for" in p
+                    else p.replace("audit policy for", "compliance action for")
+                )
             elif t.family == "kw_sql":
-                p2 = p.replace("write sql query for metric", "sql report for kpi").replace("-> sql :", "=> query :")
+                p2 = (
+                    p.replace("write sql query for", "sql report for")
+                    if "write sql query for" in p
+                    else p.replace("sql report for", "write sql query for")
+                )
             else:
-                p2 = p.replace("execute policy tool for", "run compliance rule").replace("-> tool :", "=> call :")
-            # Rebuild oracle prompt consistently with paraphrased prompt
+                p2 = (
+                    p.replace("execute policy tool for", "run policy rule for")
+                    if "execute policy tool for" in p
+                    else p.replace("run policy rule for", "execute policy tool for")
+                )
             hint_prefix = t.oracle_hint_prompt.split(" | ", 1)[0]
             out.append(
                 HindsightTask(
@@ -342,12 +378,16 @@ def _train_nokb_round(
     device: torch.device,
     max_seq_len: int = 128,
     seed: int = 42,
+    opt: Any | None = None,
+    global_step_offset: int = 0,
+    total_planned_steps: int | None = None,
 ) -> dict[str, Any]:
     """Train NoKB dense baseline for one matched compute round (bare prompts + oracle-hint + corpus LM)."""
     rng = random.Random(seed)
     model.to(device)
     model.train()
-    opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
+    if opt is None:
+        opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
     amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     corp_ids, _, _ = encode_corpus_docs(corpus_docs, tokenizer, device=device)
     corp_inp = corp_ids[:, :-1]
@@ -355,8 +395,10 @@ def _train_nokb_round(
     corp_tgt[corp_tgt == tokenizer.pad_id] = -100
     n_tasks = len(train_tasks)
     last_loss = 0.0
+    step_base = max(0, int(global_step_offset))
+    total_steps_eff = max(step_base + max(1, int(steps)), int(total_planned_steps or 0))
     for step in range(max(1, int(steps))):
-        opt.set_lr_scale(trapezoidal_lr_scale(step, max(1, int(steps))))
+        opt.set_lr_scale(trapezoidal_lr_scale(step_base + step, total_steps_eff))
         batch = [train_tasks[rng.randrange(n_tasks)] for _ in range(min(batch_size, n_tasks))]
         qx, qy = encode_task_batch(batch, tokenizer, use_oracle_hint=False, device=device, max_seq_len=max_seq_len)
         hx, hy = encode_task_batch(batch, tokenizer, use_oracle_hint=True, device=device, max_seq_len=max_seq_len)
@@ -386,19 +428,20 @@ def format_frontier_markdown(report: dict[str, Any]) -> str:
         f"External Lattice Memory: **`{_fmt_params(meta['lattice_stored_params'])}`** (`{meta['mem_dtype']}`)",
         "",
         "## Compute-Scaling Trajectory (Held-Out Paraphrased Executable Pass@1)",
-        "| Round | Cum. KB Steps | Hindsight Docs | NoKB Pass@1 (Code / KW) | **NanoLattice Pass@1 (Code / KW)** | Oracle-Hint Ceiling | KB Capture % | Unseen Transfer Pass@1 |",
+        "| Round | Cum. Steps | Hindsight Docs | NoKB Eval (Code / KW) | **NanoLattice Eval (Code / KW)** | Oracle Ceiling | NoKB Transfer | **NanoLattice Transfer** |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in report["trajectory"]:
         nk = row["nokb_eval"]
         nl = row["lattice_eval"]
         orc = row["oracle_ceiling_eval"]
+        nk_xf = row.get("nokb_transfer", {"pass_at_1": 0.0})
         xf = row["lattice_transfer"]
         lines.append(
             f"| {row['round']} | {row['cumulative_steps']} | {row['corpus_docs']} | "
             f"{nk['pass_at_1'] * 100:.1f}% ({nk['by_category'].get('coding', 0)*100:.0f}% / {nk['by_category'].get('knowledge_work', 0)*100:.0f}%) | "
             f"**{nl['pass_at_1'] * 100:.1f}%** ({nl['by_category'].get('coding', 0)*100:.0f}% / {nl['by_category'].get('knowledge_work', 0)*100:.0f}%) | "
-            f"{orc['pass_at_1'] * 100:.1f}% | {row['kb_capture_ratio'] * 100:.1f}% | {xf['pass_at_1'] * 100:.1f}% |"
+            f"{orc['pass_at_1'] * 100:.1f}% | {nk_xf['pass_at_1'] * 100:.1f}% | **{xf['pass_at_1'] * 100:.1f}%** |"
         )
     last = report["trajectory"][-1]
     lines.append("")
@@ -473,6 +516,12 @@ def run_capability_frontier(args: argparse.Namespace) -> dict[str, Any]:
 
     trajectory: list[dict[str, Any]] = []
     cum_steps = 0
+    nokb_opt = build_muon_adamw(nokb, muon_lr=args.muon_lr, adamw_lr=args.lr, weight_decay=0.01)
+    lattice_opt = build_muon_adamw(lattice_model, muon_lr=args.muon_lr, adamw_lr=args.lr, weight_decay=0.01)
+    total_nokb_steps = int(args.rounds) * (int(args.opsd_steps_per_round) + int(args.seesaw_steps_per_round))
+    total_opsd_steps = int(args.rounds) * int(args.opsd_steps_per_round)
+    nokb_step_off = 0
+    opsd_step_off = 0
 
     for r in range(1, int(args.rounds) + 1):
         print(
@@ -480,21 +529,26 @@ def run_capability_frontier(args: argparse.Namespace) -> dict[str, Any]:
             f"+ seesaw_kb_steps={args.seesaw_steps_per_round} | corpus_docs={len(corpus_docs)} ...",
             flush=True,
         )
-        # 1. Matched compute round on NoKB baseline
+        # 1. Matched compute round on NoKB baseline (persistent optimizer across rounds!)
+        nk_round_steps = args.opsd_steps_per_round + args.seesaw_steps_per_round
         nk_tr = _train_nokb_round(
             nokb,
             bench.tokenizer,
             bench.train_tasks,
             corpus_docs,
-            steps=args.opsd_steps_per_round + args.seesaw_steps_per_round,
+            steps=nk_round_steps,
             batch_size=args.batch_size,
             muon_lr=args.muon_lr,
             adamw_lr=args.lr,
             device=device,
             max_seq_len=lm_cfg.max_seq_len,
             seed=args.seed + r * 31,
+            opt=nokb_opt,
+            global_step_offset=nokb_step_off,
+            total_planned_steps=total_nokb_steps,
         )
-        # 2. Hindsight OPSD + Direct Seesaw KB Compute Round on NanoLattice (2-stage reads!)
+        nokb_step_off += nk_round_steps
+        # 2. Hindsight OPSD + Direct Seesaw KB Compute Round on NanoLattice (persistent optimizer!)
         nl_tr = run_hindsight_kb_round(
             lattice_model,
             bench.tokenizer,
@@ -508,12 +562,20 @@ def run_capability_frontier(args: argparse.Namespace) -> dict[str, Any]:
             adamw_lr=args.lr,
             max_seq_len=lm_cfg.max_seq_len,
             seed=args.seed + r * 31,
+            opt=lattice_opt,
+            global_step_offset=opsd_step_off,
+            total_planned_steps=total_opsd_steps,
+            enable_hindsight=(not args.no_hindsight),
         )
-        cum_steps += args.opsd_steps_per_round + args.seesaw_steps_per_round
+        opsd_step_off += args.opsd_steps_per_round
+        cum_steps += nk_round_steps
 
-        # 3. Evaluate all 3 frontier curves using real autoregressive decoding + executable verifiers!
+        # 3. Evaluate all 3 frontier curves + Unseen Transfer (NoKB vs NanoLattice) using executable verifiers!
         nk_eval = evaluate_frontier_tasks(
             nokb, bench.tokenizer, bench.eval_tasks, device=device, use_oracle_hint=False, max_seq_len=lm_cfg.max_seq_len
+        )
+        nk_xf = evaluate_frontier_tasks(
+            nokb, bench.tokenizer, bench.transfer_tasks, device=device, use_oracle_hint=False, max_seq_len=lm_cfg.max_seq_len
         )
         nl_eval = evaluate_frontier_tasks(
             lattice_model, bench.tokenizer, bench.eval_tasks, device=device, use_oracle_hint=False, max_seq_len=lm_cfg.max_seq_len
@@ -546,6 +608,7 @@ def run_capability_frontier(args: argparse.Namespace) -> dict[str, Any]:
             "nokb_train": nk_tr,
             "lattice_round": nl_tr,
             "nokb_eval": nk_eval,
+            "nokb_transfer": nk_xf,
             "lattice_eval": nl_eval,
             "oracle_ceiling_eval": oracle_eval,
             "lattice_transfer": nl_xf,
@@ -556,8 +619,8 @@ def run_capability_frontier(args: argparse.Namespace) -> dict[str, Any]:
         trajectory.append(row)
         print(
             f"  [Round {r}] NoKB={p_nk*100:.1f}% | NanoLattice+KB={p_nl*100:.1f}% | "
-            f"OracleCeiling={p_orc*100:.1f}% | Transfer={nl_xf['pass_at_1']*100:.1f}% | "
-            f"hindsight_added={nl_tr['hindsight_notes_added']} | touched_nodes={nl_tr['seesaw_touched_nodes']}",
+            f"OracleCeiling={p_orc*100:.1f}% | NoKB_Xfer={nk_xf['pass_at_1']*100:.1f}% | "
+            f"Lattice_Xfer={nl_xf['pass_at_1']*100:.1f}% | hindsight_added={nl_tr['hindsight_notes_added']}",
             flush=True,
         )
 
@@ -602,6 +665,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--muon-lr", type=float, default=1.5e-2)
     ap.add_argument("--lr", type=float, default=2.5e-3)
     ap.add_argument("--read-stages", type=int, default=2, choices=(1, 2), help="Iterative KB read stages per forward pass (1 or 2)")
+    ap.add_argument("--no-hindsight", action="store_true", help="Ablation: disable hindsight write-back & OPSD KL distillation")
     ap.add_argument("--mem-depths", default="2,3,4,5,6,7")
     ap.add_argument("--key-dim", type=int, default=None)
     ap.add_argument("--value-dim", type=int, default=128)

@@ -331,6 +331,10 @@ def run_hindsight_kb_round(
     freeze_backbone_in_seesaw: bool = True,
     max_seq_len: int = 128,
     seed: int = 42,
+    opt: Any | None = None,
+    global_step_offset: int = 0,
+    total_planned_steps: int | None = None,
+    enable_hindsight: bool = True,
 ) -> dict[str, Any]:
     """Run one complete Hindsight Experience Distillation + Direct-KB Compute-Investment round.
 
@@ -364,14 +368,18 @@ def run_hindsight_kb_round(
     # 2. Hindsight Write-Back: add unique hindsight notes from failures into the persistent KB corpus
     existing = set(corpus_docs)
     added_hindsight = 0
-    for ft in failed_objs:
-        if ft.hindsight_note and ft.hindsight_note not in existing:
-            corpus_docs.append(ft.hindsight_note)
-            existing.add(ft.hindsight_note)
-            added_hindsight += 1
+    if enable_hindsight:
+        for ft in failed_objs:
+            if ft.hindsight_note and ft.hindsight_note not in existing:
+                corpus_docs.append(ft.hindsight_note)
+                existing.add(ft.hindsight_note)
+                added_hindsight += 1
 
     # Pre-encode task primary docs + hindsight notes for fast O(U) episodic overlay
-    all_primary_docs = [t.hindsight_note if (t.task_id in failed_id_set and t.hindsight_note) else t.source_docs[0] for t in train_tasks]
+    all_primary_docs = [
+        t.hindsight_note if (enable_hindsight and t.task_id in failed_id_set and t.hindsight_note) else t.source_docs[0]
+        for t in train_tasks
+    ]
     all_aux_docs: list[str] = []
     seen_aux: set[str] = set()
     for t in train_tasks:
@@ -391,16 +399,19 @@ def run_hindsight_kb_round(
     # 3. Hindsight OPSD Co-Training (Teacher = oracle_hint_prompt in-context -> Student = bare prompt + Lattice KB!)
     model.memory.clear()
     model.train()
-    opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
+    if opt is None:
+        opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
     n_tasks = len(train_tasks)
     fail_indices = [i for i, t in enumerate(train_tasks) if t.task_id in failed_id_set]
     last_opsd_loss = 0.0
     last_kl = 0.0
+    step_base = max(0, int(global_step_offset))
+    total_steps_eff = max(step_base + max(1, int(opsd_steps)), int(total_planned_steps or 0))
 
     for step in range(max(0, int(opsd_steps))):
-        opt.set_lr_scale(trapezoidal_lr_scale(step, max(1, int(opsd_steps))))
+        opt.set_lr_scale(trapezoidal_lr_scale(step_base + step, total_steps_eff))
         # Over-sample failed tasks (up to 40% of batch) for concentrated hindsight repair!
-        n_fail_draw = min(len(fail_indices), max(0, batch_size // 3))
+        n_fail_draw = min(len(fail_indices), max(0, batch_size // 3)) if enable_hindsight else 0
         chosen_idx = rng.sample(fail_indices, n_fail_draw) if n_fail_draw > 0 else []
         chosen_set = set(chosen_idx)
         rem_pool = [i for i in range(n_tasks) if i not in chosen_set]
@@ -467,16 +478,19 @@ def run_hindsight_kb_round(
 
             loss = (
                 out_stu.loss
-                + float(kl_weight) * kl_loss
+                + (float(kl_weight) * kl_loss if enable_hindsight else 0.0)
                 + 0.30 * out_hint_sup.loss
                 + 0.20 * out_corp.loss
                 + 0.03 * out_stu.aux_loss
             )
             mq = out_stu.extras.get("multi_q")
             if mq is not None:
-                loss = loss + 0.20 * _key_alignment_loss(mq, q_tgt, w_keys)
+                loss = loss + 0.25 * _key_alignment_loss(mq, q_tgt, w_keys)
+            mq2 = out_stu.extras.get("multi_q_stage2")
+            if mq2 is not None:
+                loss = loss + 0.15 * _key_alignment_loss(mq2, q_tgt, w_keys)
             if w_vals.shape[0] > 1:
-                loss = loss + 0.15 * model.value_span_recon_loss(w_vals, prim_ids[idx_t], prim_cue[idx_t])
+                loss = loss + 0.20 * model.value_span_recon_loss(w_vals, prim_ids[idx_t], prim_cue[idx_t])
 
         loss.backward()
         opt.clip_grad_norm_(2.0)
@@ -496,11 +510,11 @@ def run_hindsight_kb_round(
                 p.requires_grad_(False)
         updater = SparseNodeRMSUpdater(
             model.memory,
-            lr=2e-2,
+            lr=3e-3,
             beta=0.95,
-            anchor_weight=0.01,
-            grad_clip=1.0,
-            capture_anchor=False,
+            anchor_weight=0.15,
+            grad_clip=0.5,
+            capture_anchor=True,
         )
         model.eval()
         try:

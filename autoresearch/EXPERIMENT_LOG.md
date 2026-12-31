@@ -11,3 +11,13 @@ All runs execute on a single NVIDIA GB10 workstation GPU (2026 NanoChat backbone
 4. **Real FineWeb-Edu GPT-2 BPE Pretraining Win (`7b6e8ee`):** On `HuggingFaceFW/fineweb-edu` (`vocab=24,128`, 512-chunk persistent rolling KB, 250 steps), `NanoLattice` (`28.9M` active / `62.8M` mem) achieved **Val PPL `1182.5` (BPB `2.2105`)**, beating `NoKB` (`1283.8`, BPB `2.2362`), `ProductKey` (`1282.4`, BPB `2.2359`), and `Engram` (`1414.5`, BPB `2.2665`).
 
 ---
+
+## Experiment 1 (Diagnostic Baseline — `exp1_micro_frontier.json`, commit `84b22c4`)
+- **Setup:** `micro` (`807K` NoKB / `2.31M` NanoLattice active + `31.4M` bf16 KB), 500 tasks, 5 rounds (`120` OPSD + `60` Seesaw steps/round).
+- **Result:** Unseen Transfer jumped `10.0% -> 25.0%` by Round 3, BUT Held-Out Eval peaked at `15.0%` and regressed to `8.3%` in Round 4 while `OracleCeiling` plateaued at `25.8%` (`kw_sql = 0%`, `kw_policy = 0%`).
+- **4 Root Causes Diagnosed (AutoResearch Iteration):**
+  1. Eval paraphrases introduced completely unseen delimiter tokens (`=> query :`) never present in training, collapsing `OracleCeiling` to `0%` on `kw_sql`/`kw_policy`.
+  2. `code_repair` leaked `err_tag` inside the bare prompt, allowing `NoKB` to solve `45.8%` without external lookup.
+  3. Per-round optimizer resets spiked LR back to `1.5e-2` on Rounds 4–5.
+  4. Unanchored `SparseNodeRMSUpdater(lr=2e-2, anchor_weight=0.01)` overfitted coarse nodes to single-phrasing train prompts on `eval_tasks` while clean `write_two_pass` transfer stayed at `25.0%`.
+- **Fixes Applied:** Removed answer-leaking `err_tag`, used in-vocab dual-phrasing train/eval swap (zero OOV delimiters), raised 3-hop action cardinality (`6 -> 18`), added persistent cross-round optimizer with smooth trapezoidal schedule, added Stage-2 key-alignment loss (`0.15 * align`), and anchored Seesaw (`lr=3e-3, anchor_weight=0.15, grad_clip=0.5`).
