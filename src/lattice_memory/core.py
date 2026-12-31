@@ -756,7 +756,13 @@ class _RouterResBlock(nn.Module):
             self.down.bias.zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.down(F.silu(self.up(self.norm(x))))
+        w_n = self.norm.weight.float() if self.norm.weight is not None else None
+        b_n = self.norm.bias.float() if self.norm.bias is not None else None
+        h = F.layer_norm(x.float(), self.norm.normalized_shape, w_n, b_n, self.norm.eps)
+        b_u = self.up.bias.float() if self.up.bias is not None else None
+        b_d = self.down.bias.float() if self.down.bias is not None else None
+        h = F.silu(F.linear(h, self.up.weight.float(), b_u))
+        return x.float() + F.linear(h, self.down.weight.float(), b_d)
 
 
 class SharedSimplexRouter(nn.Module):
@@ -817,10 +823,16 @@ class SharedSimplexRouter(nn.Module):
 
     def _encode_backbone(self, keys: torch.Tensor) -> torch.Tensor:
         x = F.normalize(keys.float(), dim=-1, eps=1e-6)
-        h = F.silu(self.fc1(self.norm(x)))
+        w_n = self.norm.weight.float() if self.norm.weight is not None else None
+        b_n = self.norm.bias.float() if self.norm.bias is not None else None
+        x_n = F.layer_norm(x, self.norm.normalized_shape, w_n, b_n, self.norm.eps)
+        b1 = self.fc1.bias.float() if self.fc1.bias is not None else None
+        h = F.silu(F.linear(x_n, self.fc1.weight.float(), b1))
         for blk in self.res_blocks:
             h = blk(h)
-        return self.out_norm(h)
+        w_o = self.out_norm.weight.float() if self.out_norm.weight is not None else None
+        b_o = self.out_norm.bias.float() if self.out_norm.bias is not None else None
+        return F.layer_norm(h, self.out_norm.normalized_shape, w_o, b_o, self.out_norm.eps)
 
     def _sparse_step_softmax(self, logits: torch.Tensor) -> torch.Tensor:
         scaled = logits / max(self.router_temp, 1e-3)
@@ -834,22 +846,27 @@ class SharedSimplexRouter(nn.Module):
         """Return per-layer fuzzy +1 increment distributions s of shape (..., P, L, k) in fp32."""
         with _disable_autocast(keys.device):
             h = self._encode_backbone(keys)
-            base_logits = self.fc2(h).reshape(*keys.shape[:-1], self.num_paths, self.num_levels, self.simplex_dim)
+            b2 = self.fc2.bias.float() if self.fc2.bias is not None else None
+            base_logits = F.linear(h, self.fc2.weight.float(), b2).reshape(
+                *keys.shape[:-1], self.num_paths, self.num_levels, self.simplex_dim
+            )
             if self.pos_to_step is None:
                 return self._sparse_step_softmax(base_logits)
 
             # State-conditioned walk: layer l sees cumulative normalized position p_{l-1} = u_{l-1} / d_{l-1}!
             steps_list: list[torch.Tensor] = []
             u_curr: torch.Tensor | None = None
-            w_all = self.pos_to_step.weight.reshape(self.num_levels, self.simplex_dim, self.simplex_dim)
+            w_all = self.pos_to_step.weight.float().reshape(self.num_levels, self.simplex_dim, self.simplex_dim)
+            deltas = self._step_deltas.to(device=keys.device, dtype=torch.float32)
+            depths_f = self._depths_f.to(device=keys.device, dtype=torch.float32)
             for lvl in range(self.num_levels):
                 logits_l = base_logits[..., lvl, :]  # (..., P, k)
                 if lvl > 0 and u_curr is not None:
-                    p_prev = u_curr / self._depths_f[lvl - 1]
+                    p_prev = u_curr / depths_f[lvl - 1]
                     logits_l = logits_l + F.linear(p_prev, w_all[lvl])
                 s_l = self._sparse_step_softmax(logits_l)
                 steps_list.append(s_l)
-                inc = s_l * self._step_deltas[lvl]
+                inc = s_l * deltas[lvl]
                 u_curr = inc if u_curr is None else (u_curr + inc)
             return torch.stack(steps_list, dim=-2)
 
@@ -941,7 +958,8 @@ class MultiQueryLatticeProjector(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map ``(..., in_dim)`` -> ``(..., Q, key_dim)`` unit-normalized specialized query keys."""
-        q = self.proj(x).reshape(*x.shape[:-1], self.num_queries, self.key_dim)
+        w = self.proj.weight
+        q = F.linear(x.to(w.dtype), w).reshape(*x.shape[:-1], self.num_queries, self.key_dim)
         return F.normalize(q.float(), dim=-1, eps=1e-6).to(x.dtype)
 
     def diversity_loss(self, queries: torch.Tensor) -> torch.Tensor:

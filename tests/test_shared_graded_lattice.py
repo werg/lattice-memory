@@ -1022,5 +1022,41 @@ def test_router_diversity_and_balance_loss_penalizes_key_collapse() -> None:
     assert loss_col > loss_div + 0.15, f"Expected collapsed walks ({loss_col:.4f}) >> diverse ({loss_div:.4f})"
 
 
+def test_router_and_mq_projector_bfloat16_weights_mixed_dtype_safe() -> None:
+    """bf16-cast SharedSimplexRouter and MultiQueryLatticeProjector must run cleanly in fp32 without LayerNorm dtype mismatch (TorchTPU)."""
+    from lattice_memory import MultiQueryLatticeProjector
+
+    torch.manual_seed(77)
+    cfg = LatticeConfig(
+        key_dim=32,
+        value_dim=32,
+        simplex_dim=8,
+        num_paths=4,
+        dyadic_depths=(2, 3, 4),
+        router_num_layers=2,
+        state_conditioned_router=True,
+    )
+    router = SharedSimplexRouter(cfg).to(dtype=torch.bfloat16)
+    mq = MultiQueryLatticeProjector(48, 32, num_queries=4).to(dtype=torch.bfloat16)
+
+    x_bf16 = torch.randn(4, 48, dtype=torch.bfloat16, requires_grad=True)
+    q_bf16 = mq(x_bf16)
+    assert q_bf16.dtype == torch.bfloat16
+    walks = router(q_bf16)
+    assert walks.dtype == torch.float32
+    assert torch.isfinite(walks).all()
+    (walks.pow(2).mean() + router.diversity_and_balance_loss(walks)).backward()
+    assert x_bf16.grad is not None and torch.isfinite(x_bf16.grad).all()
+    for p in router.parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+
+    # Also verify fp32 inputs against bf16 weights
+    x_fp32 = torch.randn(4, 48, dtype=torch.float32)
+    q_fp32 = mq(x_fp32)
+    walks2 = router(q_fp32)
+    assert walks2.dtype == torch.float32 and torch.isfinite(walks2).all()
+
+
+
 
 
