@@ -535,6 +535,76 @@ class ResidualLatticeMerger(nn.Module):
         return LatticeMemoryState(masses=tuple(out_masses), val_sums=tuple(out_vals))
 
     @torch.no_grad()
+    def prepare_overlay_base(
+        self,
+        mem_a: DifferentiableLatticeMemory,
+        mem_b: DifferentiableLatticeMemory,
+        *,
+        weight_a: float = 1.0,
+        weight_b: float = 1.0,
+    ) -> tuple[DifferentiableLatticeMemory, list[_SparseLevelMerge]]:
+        """Precompute the analytical DAG pushdown base memory & sparse overlap records once.
+
+        Pass the returned ``level_results`` to :meth:`compute_overlay_from_base` across many
+        training steps to avoid re-cloning 1B-100B+ tables or re-running analytical pushdown!
+        """
+        dev = next(self.parameters()).device
+        base_mem = mem_a.clone_detached(blank=True)
+        level_results = list(
+            _iter_analytical_merge_levels(
+                mem_a, mem_b, weight_a=weight_a, weight_b=weight_b, pushdown=True, device=dev
+            )
+        )
+        for res in level_results:
+            if res.union_idx.numel() > 0:
+                base_mem.write_rows_fp32(res.lvl, res.union_idx, res.mm_u, res.vm_u)
+        return base_mem, level_results
+
+    def compute_overlay_from_base(
+        self,
+        level_results: Sequence[_SparseLevelMerge],
+    ) -> Any:
+        """Build a differentiable O(overlap) ``SparseLatticeOverlay`` from precomputed level records."""
+        from lattice_memory.core import SparseLatticeOverlay
+
+        dev = next(self.parameters()).device
+        sorted_ids: list[torch.Tensor] = []
+        delta_masses: list[torch.Tensor] = []
+        delta_val_sums: list[torch.Tensor] = []
+        for res in level_results:
+            if res.ov_idx.numel() > 0:
+                delta_mean = self._compute_overlap_delta(res, dev)
+                sorted_ids.append(res.ov_idx)
+                delta_masses.append(torch.zeros_like(res.mm_ov))
+                delta_val_sums.append(res.mm_ov.unsqueeze(-1) * delta_mean)
+            else:
+                sorted_ids.append(torch.empty(0, dtype=torch.int64, device=dev))
+                delta_masses.append(torch.empty(0, dtype=torch.float32, device=dev))
+                delta_val_sums.append(torch.empty((0, self.value_dim), dtype=torch.float32, device=dev))
+        return SparseLatticeOverlay(
+            sorted_ids=tuple(sorted_ids),
+            delta_masses=tuple(delta_masses),
+            delta_val_sums=tuple(delta_val_sums),
+        )
+
+    def forward_overlay(
+        self,
+        mem_a: DifferentiableLatticeMemory,
+        mem_b: DifferentiableLatticeMemory,
+        *,
+        weight_a: float = 1.0,
+        weight_b: float = 1.0,
+    ) -> tuple[DifferentiableLatticeMemory, Any]:
+        """O(U) differentiable residual merge returning ``(analytical_base_mem, SparseLatticeOverlay)``.
+
+        Scales ``ResidualLatticeMerger`` training to 1B-100B+ ``int4``/``mmap`` tables in O(overlap nodes) RAM!
+        """
+        base_mem, level_results = self.prepare_overlay_base(
+            mem_a, mem_b, weight_a=weight_a, weight_b=weight_b
+        )
+        return base_mem, self.compute_overlay_from_base(level_results)
+
+    @torch.no_grad()
     def merge(
         self,
         mem_a: DifferentiableLatticeMemory,

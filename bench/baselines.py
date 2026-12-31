@@ -984,7 +984,7 @@ class NanoLatticeModel(BaseBenchModel):
         ctx_dim = (
             int(channel_context_dim)
             if channel_context_dim is not None
-            else min(128, max(64, self.lattice_config.value_dim))
+            else min(256, max(128, min(lm_config.n_embd, self.lattice_config.value_dim)))
         )
 
         # All 5 injection channels active simultaneously over ALL Q * (L + P) rich slots!

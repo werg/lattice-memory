@@ -17,8 +17,10 @@ Every comparison arm shares the **exact same 2026 `karpathy/nanochat` leaderboar
   - `EngramBaseline`: DeepSeek Conditional Memory style O(1) multi-head hashed bigram + trigram table lookup with context-aware sigmoid gating + causal depthwise conv1d.
   - `ProductKeyBaseline`: Meta FAIR Memory Layers at Scale style flat 2-factor (`sqrt(C) x sqrt(C)`) product-key top-k lookup with SwiGLU-gated value sum.
   - `NanoLatticeModel`: Full `werg/lattice-memory` (`DifferentiableLatticeMemory`, `k=16` consecutive DAG, state-conditioned residual `SharedSimplexRouter`, `Q=4` `MultiQueryLatticeProjector`, rich `Q * (L + P)` slots, **all 5 injection channels** — Direct KV prefix, pre-RoPE KV edits, FFN HyperLoRA, full-lattice control vectors, and post-`final_norm` FWEM uncertainty-gated Memory-Token Reader — with note-count sink normalization and trainable `LatticeSourceWriter` MLP).
-- [`bench/tasks.py`](tasks.py) — Multi-domain offline benchmark (Domain A Science, Domain B API Specs, Domain C 2-Hop Relations) with strict train/eval paraphrase separation + unseen Hot-Swap, Seesaw, and Expert A/B splits, plus `TextShardBenchmark` for real-text LM shards.
-- [`bench/run_showcase.py`](run_showcase.py) — Complete 5-part runner outputting Markdown tables and `--out-json`.
+- [`bench/tasks.py`](tasks.py) — 4-domain offline benchmark (**Domain A** Science, **Domain B** API Specs, **Domain C** True 2-Document Multi-Hop `entity -> guild` + separate `guild -> protocol`, **Domain D** Procedural / API Rule Externalization with novel runtime inputs stressing FFN HyperLoRA & Control Vectors) with strict train/eval paraphrase separation + unseen Hot-Swap, Seesaw, Disjoint Expert A/B, High-Conflict 50%-Shared-Entity Expert A/B, and Disjoint Merger Training splits.
+- [`bench/text_shards.py`](text_shards.py) — Real pretraining text & BPE shard loader (`tiktoken` `gpt2`/`cl100k_base`/`o200k_base`, headered `nanochat`/`modded-nanogpt` `.bin`, `.parquet`, `.npy`, `.pt`, `.jsonl`, `.txt`), 1-shard HuggingFace fetcher (`--hf-dataset climbmix|fineweb-edu`), persistent rolling corpus KB ingestion, Bits-per-Byte (BPB), and **Long-Tail / Rare-Entity Recall** evaluation.
+- [`bench/run_showcase.py`](run_showcase.py) — Complete 5-part runner (Head-to-Head + per-domain breakdown, Counterfactual `fact_swap` + `0 -> 0` blank check, Leave-One-Channel-Out 5-channel ablation, 2-Phase Seesaw cycle, Disjoint + High-Conflict Opaque Merge with trained `ResidualLatticeMerger`) outputting Markdown tables and `--out-json`.
+- [`bench/pareto_sweep.py`](pareto_sweep.py) — Iso-Active-Param / Equivalent-Dense-Size Pareto Sweep comparing the dense 2026 NanoChat frontier (`micro` -> `tiny` -> `small` -> `nanochat-d12`) against `NanoLattice` (`100M` / `1.13B int4` / `10B+ mmap-int4`) on `4k–50k` facts and computing the headline **Equivalent Dense Parameter Multiplier**.
 
 ## Quick Start
 
@@ -58,17 +60,44 @@ python -m bench.run_showcase \
   --skip-baselines
 ```
 
-### 4. Real-Text LM Mode (NVIDIA ClimbMix / FineWeb / WikiText Shards)
+### 4. Real Pretraining Text & BPE Shard Mode (NVIDIA ClimbMix / FineWeb-Edu + Rolling Corpus KB)
 
-Pass `--text-file` with any plain-text file (`.txt`) or pre-tokenized shard (`.npy`, `.bin` `uint16`, or `.pt` — including NVIDIA ClimbMix or FineWeb token shards exported by `nanochat` / `modded-nanogpt`) for strictly causal chunk-level KB LM perplexity comparison across all 4 arms:
+Pass `--hf-dataset climbmix` or `--hf-dataset fineweb-edu` (downloads 1 real pretraining parquet shard via `huggingface_hub` and caches it locally) or `--text-file` with any `.parquet`, `.jsonl`, `.txt`, `.npy`, `.pt`, or headered `nanochat` / `modded-nanogpt` `.bin` shard. Reports held-out **Val NLL**, **Val PPL**, **Bits-per-Byte (BPB)**, and **Long-Tail Rare-Entity Recall NLL** with a persistent multi-thousand-chunk rolling corpus KB:
 
 ```bash
 python -m bench.run_showcase \
   --preset tiny \
   --device cuda \
-  --text-file /path/to/climbmix_or_fineweb_shard.bin \
+  --hf-dataset fineweb-edu \
+  --tokenizer gpt2 \
+  --compact-vocab \
+  --max-tokens 300000 \
+  --corpus-chunks 512 \
+  --steps 250 \
+  --out-json /tmp/nanolattice_fineweb_bpe.json
+```
+
+### 5. Iso-Active-Param / Equivalent-Dense-Size Pareto Sweep (`bench.pareto_sweep`)
+
+Compare the dense 2026 NanoChat frontier (`micro` -> `tiny` -> `small` -> `nanochat-d12`) against `NanoLattice` (`125M` / `1.13B int4` / `10B+ mmap-int4`) on `4k–50k` facts where dense models hit a hard parametric capacity wall, fitting a dense log-linear scaling law to compute the headline **Equivalent Dense Parameter Multiplier**:
+
+```bash
+# Quick ~3-5 min GPU Pareto sweep on 4,096 facts
+python -m bench.pareto_sweep \
+  --mode quick \
+  --device cuda \
+  --n-train-facts 4096 \
   --steps 300 \
-  --out-json /tmp/nanolattice_lm.json
+  --out-json /tmp/pareto_quick.json
+
+# Full 10k-50k fact sweep including nanochat-d12 (85M active) and 10B+ disk-mmap NanoLattice
+python -m bench.pareto_sweep \
+  --mode full \
+  --device cuda \
+  --n-train-facts 16384 \
+  --mmap-dir /tmp/pareto_mmap_10b \
+  --steps 400 \
+  --out-json /tmp/pareto_full.json
 ```
 
 ## Iterating Quickly on KB Architectures

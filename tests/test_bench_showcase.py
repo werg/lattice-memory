@@ -289,11 +289,24 @@ def test_end_to_end_cli_showcase_and_text_shard_mode(tmp_path: Path) -> None:
     }
     assert loaded["seesaw"]["rollback_max_err"] < 1e-5
     assert "dag_pushdown_merge" in loaded["opaque_merge"]
+    assert "high_conflict" in loaded["opaque_merge"]
+    assert "trained_residual_merger" in loaded["opaque_merge"]["high_conflict"]
+    assert set(loaded["by_domain"].keys()) == {
+        "science", "api", "multihop", "procedural"
+    }
     assert report["meta"]["preset"] == "micro"
 
-    # 2. Task Suite B real-text shard mode smoke
+    # 2. Task Suite B real-text shard mode smoke (with tiktoken BPE + persistent rolling corpus KB + rare-entity recall)
     txt_file = tmp_path / "sample_corpus.txt"
-    txt_file.write_text(("The curved-walk graded lattice stores structured facts cleanly. " * 200) + "\n")
+    txt_file.write_text(
+        (
+            "The curved-walk graded lattice stores structured facts cleanly. "
+            "Zirconium-947 resonates with Quasar-Helios-19 under cryogenic pressure. "
+            "Protocol Xylon-42 enforces strict idempotency on distributed transactions. "
+        )
+        * 120
+        + "\n"
+    )
     shard = TextShardBenchmark(txt_file, seq_len=32)
     assert shard.vocab_size >= 256
     args_txt = build_arg_parser().parse_args(
@@ -306,9 +319,116 @@ def test_end_to_end_cli_showcase_and_text_shard_mode(tmp_path: Path) -> None:
             "--mem-dtype", "fp32",
             "--value-dim", "32",
             "--text-file", str(txt_file),
+            "--tokenizer", "gpt2",
+            "--compact-vocab",
+            "--corpus-chunks", "16",
             "--skip-baselines",
         ]
     )
     rep_txt = run_showcase(args_txt)
     assert rep_txt["mode"] == "text_shard"
     assert rep_txt["results"]["NanoLattice"]["val_ppl"] > 0.0
+    assert rep_txt["results"]["NanoLattice"]["val_bpb"] > 0.0
+    assert rep_txt["results"]["NanoLattice"]["rare_entity_nll"] > 0.0
+
+
+def test_four_scaleup_pillars_multihop_procedural_bpe_pareto_and_residual_merger(tmp_path: Path) -> None:
+    from bench.pareto_sweep import (
+        _fit_dense_scaling_law,
+        build_arg_parser as pareto_parser,
+        estimate_equivalent_dense_params,
+        run_pareto_sweep,
+    )
+    from bench.text_shards import RealTextShardBenchmark
+    from lattice_memory import ResidualLatticeMerger
+
+    # Pillar 1: RealTextShardBenchmark with tiktoken BPE, compact_vocab, corpus_chunks, BPB & rare_token_mask
+    corpus = tmp_path / "bpe_corpus.txt"
+    base_p = (
+        "Distributed systems combine consensus protocols with fault tolerant storage engines. "
+        "Rare entity Vespera-9012 interacts with Cobalt-7741 in sector Omega-31. "
+    )
+    corpus.write_text(base_p * 80)
+    bpe_bench = RealTextShardBenchmark(
+        corpus, seq_len=24, tokenizer="gpt2", max_tokens=2048, compact_vocab=True
+    )
+    assert bpe_bench.tokenizer_name == "gpt2"
+    assert bpe_bench.vocab_size <= 512
+    assert bpe_bench.nll_to_bpb(1.0) > 0.0
+    chunks = bpe_bench.build_corpus_chunks("train", 8)
+    assert chunks.shape[1] == 24 and chunks.shape[0] >= 1
+    prev_c, inp, tgt = bpe_bench.sample_batch("val", 4, __import__("random").Random(0))
+    assert prev_c.shape == inp.shape == tgt.shape == (4, 24)
+    rmask = bpe_bench.rare_token_mask(tgt)
+    assert rmask.shape == tgt.shape and rmask.dtype == torch.bool
+
+    # Pillar 2: True 2-document Multi-Hop (split entity->guild and guild->protocol) + Domain D Procedural rules
+    bench, lm_cfg, lat_cfg = _tiny_bench_and_cfg()
+    mh_facts = [f for f in bench.train_facts if f.domain == "multihop"]
+    pr_facts = [f for f in bench.train_facts if f.domain == "procedural"]
+    assert len(mh_facts) >= 4 and len(pr_facts) >= 4
+    docs_mh = mh_facts[0].source_documents()
+    assert len(docs_mh) == 2
+    assert mh_facts[0].answer not in docs_mh[0]  # hop 1 doc does NOT contain final answer!
+    assert mh_facts[0].answer in docs_mh[1]  # hop 2 doc holds the guild -> protocol answer!
+    assert pr_facts[0].rule_op is not None and pr_facts[0].query_input is not None
+    assert pr_facts[0].answer not in pr_facts[0].source_documents()[0]  # procedural rule doc does NOT contain novel runtime output!
+    # encode_documents expands 2-doc multihop facts into 2 separate documents
+    doc_ids, _, _ = bench.encode_documents(mh_facts[:4], expand_multihop=True)
+    assert doc_ids.shape[0] == 8
+
+    # Pillar 4: ResidualLatticeMerger.forward_overlay O(U) parity with merge() + High-Conflict 50% shared entities
+    assert len(bench.conflict_expert_a_facts) > 0 and len(bench.conflict_expert_b_facts) > 0
+    ent_a = {f.entity for f in bench.conflict_expert_a_facts}
+    ent_b = {f.entity for f in bench.conflict_expert_b_facts}
+    assert len(ent_a & ent_b) >= len(bench.conflict_expert_a_facts) // 3  # genuine high-overlap conflict!
+
+    model = NanoLatticeModel(lm_cfg, lattice_config=lat_cfg, num_queries=4, hyper_lora_rank=16, init_gate=0.15)
+    mem_a = model.memory.clone_detached(blank=True)
+    mem_b = model.memory.clone_detached(blank=True)
+    da, ca, ea = bench.encode_documents(bench.conflict_expert_a_facts[:8])
+    db, cb, eb = bench.encode_documents(bench.conflict_expert_b_facts[:8])
+    model.ingest_documents(da, ca, ea, pad_id=bench.tokenizer.pad_id, clear_first=True, target_memory=mem_a)
+    model.ingest_documents(db, cb, eb, pad_id=bench.tokenizer.pad_id, clear_first=True, target_memory=mem_b)
+
+    merger = ResidualLatticeMerger(value_dim=lat_cfg.value_dim, num_levels=model.memory.num_levels, hidden_dim=32)
+    with torch.no_grad():
+        # Give output head small nonzero weight to verify exact forward_overlay == merge parity
+        merger.net[-1].weight.fill_(0.02)
+    ka, _ = model.encode_source_kv(da, ca, ea, pad_id=bench.tokenizer.pad_id, detach_backbone=True)
+    merged_mat = merger.merge(mem_a, mem_b)
+    base_m, ov = merger.forward_overlay(mem_a, mem_b)
+    out_mat = merged_mat.read(ka).values.float()
+    out_ov = base_m.read(ka, sparse_overlay=ov).values.float()
+    assert torch.allclose(out_mat, out_ov, atol=1e-4, rtol=1e-4)
+    # Verify gradients flow through compute_overlay_from_base -> ResidualLatticeMerger parameters
+    out_ov.square().mean().backward()
+    assert merger.net[-1].weight.grad is not None
+    assert float(merger.net[-1].weight.grad.abs().sum().item()) > 0.0
+
+    # Pillar 3: Iso-Active-Param Pareto Sweep smoke + scaling law math
+    law = _fit_dense_scaling_law(
+        [
+            {"active_params": 1_000_000, "paraphrase": {"nll": 4.0}},
+            {"active_params": 10_000_000, "paraphrase": {"nll": 3.0}},
+        ]
+    )
+    assert law is not None
+    assert estimate_equivalent_dense_params(2.0, law) == pytest.approx(100_000_000.0, rel=1e-4)
+
+    pareto_json = tmp_path / "pareto_smoke.json"
+    p_args = pareto_parser().parse_args(
+        [
+            "--mode", "smoke",
+            "--device", "cpu",
+            "--steps", "2",
+            "--batch-size", "8",
+            "--n-train-facts", "32",
+            "--n-hotswap-facts", "16",
+            "--out-json", str(pareto_json),
+        ]
+    )
+    p_rep = run_pareto_sweep(p_args)
+    assert pareto_json.exists()
+    assert len(p_rep["points"]) == 3
+    assert {pt["label"] for pt in p_rep["points"]} == {"NoKB-micro", "NoKB-tiny", "NanoLattice-micro-10M"}

@@ -85,6 +85,29 @@ _MULTIHOP_PROPS: list[tuple[str, str, str, list[str]]] = [
     ("schedule", "cadence policy", "sync interval", [f"every {n}m" for n in range(5, 325, 5)]),
 ]
 
+# Domain D: Procedural / API rule externalization (novel runtime input -> rule applied via FFN HyperLoRA & Control Vectors!)
+_PROCEDURAL_RULES: list[tuple[str, str, str]] = [
+    ("add_3", "plus3", "alpha"),
+    ("add_5", "plus5", "beta"),
+    ("sub_2", "minus2", "gamma"),
+    ("mul_2", "double", "delta"),
+    ("tag_ox", "prefix_ox", "ox"),
+    ("tag_hy", "prefix_hy", "hy"),
+]
+_PROCEDURAL_INPUTS: list[int] = list(range(10, 42))
+
+
+def _eval_procedural_rule(rule_op: str, rule_tag: str, x: int) -> str:
+    if rule_op == "add_3":
+        return f"{x + 3} {rule_tag}"
+    if rule_op == "add_5":
+        return f"{x + 5} {rule_tag}"
+    if rule_op == "sub_2":
+        return f"{x - 2} {rule_tag}"
+    if rule_op == "mul_2":
+        return f"{x * 2} {rule_tag}"
+    return f"{rule_tag} {x}"
+
 
 class BenchTokenizer:
     """Fast deterministic whitespace/punctuation tokenizer with zero-OOV compositional vocab."""
@@ -149,35 +172,68 @@ class BenchTokenizer:
 
 @dataclass(frozen=True)
 class FactItem:
-    """One structured multi-domain fact with canonical source prose and separated query surface forms."""
+    """One structured multi-domain fact or procedural rule with separated query surface forms."""
 
     fact_id: int
-    domain: str  # "science" | "api" | "multihop"
+    domain: str  # "science" | "api" | "multihop" | "procedural"
     entity: str  # e.g. "val dor 4 2"
     prop_canonical: str
     prop_syn_a: str
     prop_syn_b: str
     answer: str  # 2-token answer value
-    bridge_entity: str | None = None  # intermediate hop entity for Domain C ("multihop")
+    bridge_entity: str | None = None  # intermediate hop entity for Domain C ("multihop", 2 separate docs!)
+    rule_op: str | None = None  # procedural operator for Domain D ("procedural")
+    rule_tag: str | None = None
+    query_input: int | None = None
 
-    def source_document(self) -> str:
-        """Prose Style 1: Canonical factual record written into the external KB."""
+    def source_documents(self) -> tuple[str, ...]:
+        """Canonical source document(s) written into the external KB.
+
+        Domain C (``multihop``) splits into **TWO SEPARATE DOCUMENTS** (entity -> guild, guild -> answer)
+        so no single document connects entity to answer! Domain D (``procedural``) stores the reusable
+        transformation rule without the novel runtime query input!
+        """
         if self.domain == "multihop" and self.bridge_entity is not None:
-            return (
-                f"doc | {self.domain} | entity : {self.entity} | link : {self.bridge_entity} | "
+            doc_hop1 = (
+                f"doc | multihop_link | entity : {self.entity} | "
+                f"prop : {self.prop_canonical} | val : {self.bridge_entity} ."
+            )
+            doc_hop2 = (
+                f"doc | multihop_rule | entity : {self.bridge_entity} | "
                 f"prop : {self.prop_canonical} | val : {self.answer} ."
+            )
+            return (doc_hop1, doc_hop2)
+        if self.domain == "procedural" and self.rule_op is not None and self.rule_tag is not None:
+            return (
+                f"doc | procedural | entity : {self.entity} | "
+                f"prop : {self.prop_canonical} | val : {self.rule_op} {self.rule_tag} .",
             )
         return (
             f"doc | {self.domain} | entity : {self.entity} | "
-            f"prop : {self.prop_canonical} | val : {self.answer} ."
+            f"prop : {self.prop_canonical} | val : {self.answer} .",
         )
+
+    def source_document(self) -> str:
+        """Primary canonical source document (backward-compatible single-string view)."""
+        return self.source_documents()[0]
 
     def exact_query_prompt(self) -> str:
         """Exact-form query matching primary training phrasing."""
+        if self.domain == "procedural" and self.query_input is not None:
+            return (
+                f"ask | {self.domain} | entity : {self.entity} | "
+                f"prop : {self.prop_canonical} | input : {self.query_input} | ans :"
+            )
         return f"ask | {self.domain} | entity : {self.entity} | prop : {self.prop_canonical} | ans :"
 
     def train_paraphrase_prompts(self) -> tuple[str, str, str]:
         """Training-only paraphrase templates (teach semantic synonym equivalence)."""
+        if self.domain == "procedural" and self.query_input is not None:
+            return (
+                f"query {self.domain} : apply {self.prop_canonical} of {self.entity} to {self.query_input} ? =>",
+                f"for {self.domain} , run {self.prop_syn_a} of {self.entity} on {self.query_input} :",
+                f"exec {self.prop_syn_b} for {self.entity} with {self.query_input} =>",
+            )
         return (
             f"query {self.domain} : what is the {self.prop_canonical} of {self.entity} ? =>",
             f"for {self.domain} , report the {self.prop_syn_a} of {self.entity} :",
@@ -186,6 +242,12 @@ class FactItem:
 
     def eval_paraphrase_prompts(self) -> tuple[str, str, str]:
         """Held-out evaluation paraphrase templates (unseen word order & n-grams over trained vocab)."""
+        if self.domain == "procedural" and self.query_input is not None:
+            return (
+                f"for {self.entity} , apply {self.prop_syn_a} on {self.query_input} in {self.domain} :",
+                f"in {self.domain} , run {self.entity} {self.prop_syn_b} with {self.query_input} ? =>",
+                f"compute for {self.entity} the {self.prop_canonical} of {self.query_input} =>",
+            )
         return (
             f"for {self.entity} , state the {self.prop_syn_a} in {self.domain} :",
             f"in {self.domain} , what is {self.entity} {self.prop_syn_b} ? =>",
@@ -209,7 +271,12 @@ class MultiDomainBenchmark:
         rng = random.Random(self.seed)
 
         # Build a large pool of unique compositional entities (scales seamlessly to 1M+ facts!)
-        total_needed = int(n_train_facts) + int(n_hotswap_facts) + int(n_seesaw_facts) + 2 * int(n_expert_facts)
+        total_needed = (
+            int(n_train_facts)
+            + int(n_hotswap_facts)
+            + int(n_seesaw_facts)
+            + 6 * int(n_expert_facts)
+        )
         if total_needed <= 90_000:
             all_entities = [
                 f"{sa} {sb} {d1} {d2}"
@@ -231,18 +298,38 @@ class MultiDomainBenchmark:
         cursor = 0
         fact_counter = 0
 
-        def make_fact(domain: str, ent: str) -> FactItem:
+        # Deterministic guild -> (prop -> answer) table so 2-document multihop rules stay consistent per guild!
+        guild_rules: dict[tuple[str, str], str] = {}
+
+        def make_fact(
+            domain: str,
+            ent: str,
+            *,
+            prop_override: tuple[str, str, str, list[str]] | None = None,
+        ) -> FactItem:
             nonlocal fact_counter
+            bridge = None
+            rule_op = None
+            rule_tag = None
+            q_in = None
             if domain == "science":
-                prop, syn_a, syn_b, pool = rng.choice(_SCIENCE_PROPS)
-                bridge = None
+                prop, syn_a, syn_b, pool = prop_override if prop_override is not None else rng.choice(_SCIENCE_PROPS)
+                ans = rng.choice(pool)
             elif domain == "api":
-                prop, syn_a, syn_b, pool = rng.choice(_API_PROPS)
-                bridge = None
+                prop, syn_a, syn_b, pool = prop_override if prop_override is not None else rng.choice(_API_PROPS)
+                ans = rng.choice(pool)
+            elif domain == "procedural":
+                prop, syn_a, syn_b = ("policy rule", "transform op", "handler rule")
+                rule_op, _, rule_tag = rng.choice(_PROCEDURAL_RULES)
+                q_in = rng.choice(_PROCEDURAL_INPUTS)
+                ans = _eval_procedural_rule(rule_op, rule_tag, q_in)
             else:
-                prop, syn_a, syn_b, pool = rng.choice(_MULTIHOP_PROPS)
+                prop, syn_a, syn_b, pool = prop_override if prop_override is not None else rng.choice(_MULTIHOP_PROPS)
                 bridge = f"guild_{rng.choice(_GUILD_NAMES)} {rng.randint(1, 9)}"
-            ans = rng.choice(pool)
+                gkey = (bridge, prop)
+                if gkey not in guild_rules:
+                    guild_rules[gkey] = rng.choice(pool)
+                ans = guild_rules[gkey]
             fid = fact_counter
             fact_counter += 1
             return FactItem(
@@ -254,9 +341,14 @@ class MultiDomainBenchmark:
                 prop_syn_b=syn_b,
                 answer=ans,
                 bridge_entity=bridge,
+                rule_op=rule_op,
+                rule_tag=rule_tag,
+                query_input=q_in,
             )
 
-        def make_balanced_split(n: int, domains: Sequence[str] = ("science", "api", "multihop")) -> list[FactItem]:
+        def make_balanced_split(
+            n: int, domains: Sequence[str] = ("science", "api", "multihop", "procedural")
+        ) -> list[FactItem]:
             nonlocal cursor
             items: list[FactItem] = []
             for i in range(n):
@@ -266,11 +358,43 @@ class MultiDomainBenchmark:
                 items.append(make_fact(dom, ent))
             return items
 
+        def make_high_conflict_pair(n: int) -> tuple[list[FactItem], list[FactItem]]:
+            """Build two experts sharing 50% exact entities (different props!) + 50% same-domain entities.
+
+            Forces heavy coarse/mid-level node collision so analytical DAG pushdown + trained
+            ``ResidualLatticeMerger`` are stress-tested on realistic overlapping expert merges!
+            """
+            nonlocal cursor
+            n_shared = max(1, n // 2)
+            n_unique = max(0, n - n_shared)
+            shared_ents = [all_entities[cursor + i] for i in range(n_shared)]
+            cursor += n_shared
+            exp_a: list[FactItem] = []
+            exp_b: list[FactItem] = []
+            for i, ent in enumerate(shared_ents):
+                # Same entity -> Expert A owns props 0,2; Expert B owns props 1,3 (high coarse collision!)
+                if i % 2 == 0:
+                    exp_a.append(make_fact("science", ent, prop_override=_SCIENCE_PROPS[(i // 2) % 2 * 2]))
+                    exp_b.append(make_fact("science", ent, prop_override=_SCIENCE_PROPS[(i // 2) % 2 * 2 + 1]))
+                else:
+                    exp_a.append(make_fact("api", ent, prop_override=_API_PROPS[(i // 2) % 2 * 2]))
+                    exp_b.append(make_fact("api", ent, prop_override=_API_PROPS[(i // 2) % 2 * 2 + 1]))
+            for i in range(n_unique):
+                dom = "science" if (i % 2 == 0) else "api"
+                ent_a = all_entities[cursor]
+                ent_b = all_entities[cursor + 1]
+                cursor += 2
+                exp_a.append(make_fact(dom, ent_a))
+                exp_b.append(make_fact(dom, ent_b))
+            return exp_a, exp_b
+
         self.train_facts: list[FactItem] = make_balanced_split(n_train_facts)
         self.hotswap_facts: list[FactItem] = make_balanced_split(n_hotswap_facts)
         self.seesaw_facts: list[FactItem] = make_balanced_split(n_seesaw_facts)
         self.expert_a_facts: list[FactItem] = make_balanced_split(n_expert_facts, domains=("science",))
         self.expert_b_facts: list[FactItem] = make_balanced_split(n_expert_facts, domains=("api",))
+        self.conflict_expert_a_facts, self.conflict_expert_b_facts = make_high_conflict_pair(n_expert_facts)
+        self.merge_train_a_facts, self.merge_train_b_facts = make_high_conflict_pair(n_expert_facts)
 
         # Fit deterministic tokenizer over ALL tokens across all splits & templates (zero OOV!)
         self.tokenizer = BenchTokenizer()
@@ -280,10 +404,15 @@ class MultiDomainBenchmark:
             + self.seesaw_facts
             + self.expert_a_facts
             + self.expert_b_facts
+            + self.conflict_expert_a_facts
+            + self.conflict_expert_b_facts
+            + self.merge_train_a_facts
+            + self.merge_train_b_facts
         )
         vocab_texts: list[str] = []
         for f in all_splits:
-            vocab_texts.append(f.source_document())
+            for d_txt in f.source_documents():
+                vocab_texts.append(d_txt)
             vocab_texts.append(f.exact_query_prompt() + " " + f.answer)
             for p in f.train_paraphrase_prompts():
                 vocab_texts.append(p + " " + f.answer)
@@ -300,26 +429,38 @@ class MultiDomainBenchmark:
         return ((v + 63) // 64) * 64
 
     def encode_documents(
-        self, facts: Sequence[FactItem], *, device: torch.device | str = "cpu"
+        self,
+        facts: Sequence[FactItem],
+        *,
+        device: torch.device | str = "cpu",
+        expand_multihop: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode source documents -> ``(doc_ids [N, T], cue_pos [N], end_pos [N])``.
+        """Encode source documents -> ``(doc_ids [M, T], cue_pos [M], end_pos [M])``.
 
-        ``cue_pos`` is automatically found from the raw token sequence (the ``:`` after ``val``),
-        and ``end_pos`` is the final non-pad token — strictly deterministic from raw text!
+        When ``expand_multihop=True``, expands 2-document Domain C (``multihop``) facts into BOTH
+        their separate hop-1 (entity -> guild) and hop-2 (guild -> answer) documents (deduplicating
+        identical guild rule docs) for corpus ingestion and multi-hop training!
         """
         seqs: list[list[int]] = []
         cues: list[int] = []
         ends: list[int] = []
+        seen_hop2: set[str] = set()
         for f in facts:
-            ids = self.tokenizer.encode(f.source_document(), add_bos=True, add_eos=True)
-            cue_idx = max(1, int(len(ids) * 0.65))
-            for idx in range(len(ids) - 1):
-                if ids[idx] == self._val_tok_id and ids[idx + 1] == self._colon_tok_id:
-                    cue_idx = idx + 1
-                    break
-            seqs.append(ids)
-            cues.append(cue_idx)
-            ends.append(len(ids) - 1)
+            docs = f.source_documents() if expand_multihop else (f.source_document(),)
+            for d_i, d_txt in enumerate(docs):
+                if expand_multihop and d_i > 0:
+                    if d_txt in seen_hop2:
+                        continue
+                    seen_hop2.add(d_txt)
+                ids = self.tokenizer.encode(d_txt, add_bos=True, add_eos=True)
+                cue_idx = max(1, int(len(ids) * 0.65))
+                for idx in range(len(ids) - 1):
+                    if ids[idx] == self._val_tok_id and ids[idx + 1] == self._colon_tok_id:
+                        cue_idx = idx + 1
+                        break
+                seqs.append(ids)
+                cues.append(cue_idx)
+                ends.append(len(ids) - 1)
 
         max_len = max(len(s) for s in seqs)
         pad = self.tokenizer.pad_id
@@ -335,8 +476,16 @@ class MultiDomainBenchmark:
     def encode_lm_documents(
         self, facts: Sequence[FactItem], *, device: torch.device | str = "cpu"
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Next-token LM batch over source documents (for fair baseline training on source prose)."""
-        seqs = [self.tokenizer.encode(f.source_document(), add_bos=True, add_eos=True) for f in facts]
+        """Next-token LM batch over ALL source documents (including both hop-1 & hop-2 docs for fair baseline training!)."""
+        seqs: list[list[int]] = []
+        seen_hop2: set[str] = set()
+        for f in facts:
+            for d_i, d_txt in enumerate(f.source_documents()):
+                if d_i > 0:
+                    if d_txt in seen_hop2:
+                        continue
+                    seen_hop2.add(d_txt)
+                seqs.append(self.tokenizer.encode(d_txt, add_bos=True, add_eos=True))
         max_len = max(len(s) for s in seqs)
         pad = self.tokenizer.pad_id
         inp = torch.full((len(seqs), max_len - 1), pad, dtype=torch.long)

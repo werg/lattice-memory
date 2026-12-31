@@ -44,8 +44,10 @@ from bench.nano_lm import (
     trapezoidal_lr_scale,
 )
 from bench.tasks import FactItem, MultiDomainBenchmark, TextShardBenchmark
+from bench.text_shards import HF_DATASET_PRESETS, RealTextShardBenchmark, fetch_hf_text_shard
 from lattice_memory import (
     LatticeConfig,
+    ResidualLatticeMerger,
     SparseNodeRMSUpdater,
     merge_mass_weighted,
     merge_memories,
@@ -241,8 +243,9 @@ def train_baseline_model(
     facts = bench.train_facts
     n_facts = len(facts)
 
-    # Pre-encode source documents for fast LM sampling
+        # Pre-encode ALL source documents (including both hop-1 & hop-2 multihop docs!) for fair baseline training
     all_doc_inp, all_doc_tgt = bench.encode_lm_documents(facts, device=device)
+    n_lm_docs = int(all_doc_inp.shape[0])
 
     _sync_device(device)
     t_start = time.perf_counter()
@@ -252,7 +255,8 @@ def train_baseline_model(
         idx = [rng.randrange(n_facts) for _ in range(batch_size)]
         batch_facts = [facts[i] for i in idx]
         q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
-        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+        d_idx = [rng.randrange(n_lm_docs) for _ in range(batch_size)]
+        idx_t = torch.tensor(d_idx, dtype=torch.long, device=device)
         d_inp = all_doc_inp[idx_t]
         d_tgt = all_doc_tgt[idx_t]
 
@@ -342,20 +346,52 @@ def train_nanolattice_model(
     n_facts = len(facts)
     accum = max(1, int(grad_accum))
 
-    all_doc_ids, all_cue_pos, all_end_pos = bench.encode_documents(facts, device=device)
+    # Pre-encode primary docs (1:1 with facts for aligned write-key supervision) AND expanded docs (with 2-doc multihop hop-2 rules!)
+    all_doc_ids, all_cue_pos, all_end_pos = bench.encode_documents(facts, device=device, expand_multihop=False)
+    exp_doc_ids, exp_cue_pos, exp_end_pos = bench.encode_documents(facts, device=device, expand_multihop=True)
+    n_exp_docs = int(exp_doc_ids.shape[0])
+    # Extra hop-2 guild-rule docs (always included as background/episodic context for 2-doc multihop!)
+    hop2_only_facts = [f for f in facts if f.domain == "multihop"]
+    if hop2_only_facts:
+        h2_docs = []
+        seen_h2: set[str] = set()
+        for f in hop2_only_facts:
+            d2 = f.source_documents()[1]
+            if d2 not in seen_h2:
+                seen_h2.add(d2)
+                h2_docs.append(d2)
+        h2_seqs = [bench.tokenizer.encode(s, add_bos=True, add_eos=True) for s in h2_docs]
+        h2_max = max(len(s) for s in h2_seqs)
+        h2_ids = torch.full((len(h2_seqs), h2_max), bench.tokenizer.pad_id, dtype=torch.long)
+        h2_cues: list[int] = []
+        h2_ends: list[int] = []
+        for i, s in enumerate(h2_seqs):
+            h2_ids[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+            c_idx = max(1, int(len(s) * 0.65))
+            for j in range(len(s) - 1):
+                if s[j] == bench._val_tok_id and s[j + 1] == bench._colon_tok_id:
+                    c_idx = j + 1
+                    break
+            h2_cues.append(c_idx)
+            h2_ends.append(len(s) - 1)
+        hop2_ids = h2_ids.to(device)
+        hop2_cue = torch.tensor(h2_cues, dtype=torch.long, device=device)
+        hop2_end = torch.tensor(h2_ends, dtype=torch.long, device=device)
+    else:
+        hop2_ids = hop2_cue = hop2_end = None
     pad_id = bench.tokenizer.pad_id
 
     # Large-scale mode (e.g. 1B-100B+ params / mmap): ZERO full dense fp32 episodic tables!
-    # Uses O(U) differentiable SparseLatticeOverlay merged live on top of the 1B-100B+ int4/mmap distractor table!
+    # Uses O(U) differentiable SparseLatticeOverlay merged live on top of a distractor-curriculum 1B-100B+ int4/mmap table!
     large_scale_mode = (
         model.memory.config.total_value_params() > 64_000_000
         or bool(model.memory._mmap_tables)
     )
     if large_scale_mode:
-        # Seed a lightweight distractor background in the 1B+ table so batch overlays learn crisp separation
-        bg_n = min(n_facts, 256)
+        # Start with gentle background distractor count (32) + hop-2 rules, then ramp up as router sharpens!
+        bg_n = min(n_exp_docs, 32)
         model.ingest_documents(
-            all_doc_ids[:bg_n], all_cue_pos[:bg_n], all_end_pos[:bg_n], pad_id=pad_id, clear_first=True
+            exp_doc_ids[:bg_n], exp_cue_pos[:bg_n], exp_end_pos[:bg_n], pad_id=pad_id, clear_first=True
         )
 
     _sync_device(device)
@@ -367,11 +403,13 @@ def train_nanolattice_model(
         lr_scale = trapezoidal_lr_scale(step, steps)
         opt.set_lr_scale(lr_scale)
         if large_scale_mode and step > 0 and rebuild_every > 0 and (step % rebuild_every == 0):
-            # Refresh background distractors with current trained writer/router so background never goes stale
-            bg_idx = rng.sample(range(n_facts), min(n_facts, 256))
+            # Distractor curriculum: ramp background distractors 32 -> 128 as 256D router sharpens
+            frac = float(step) / max(float(steps), 1.0)
+            target_bg = min(n_exp_docs, int(round(32 + 96 * frac)))
+            bg_idx = rng.sample(range(n_exp_docs), target_bg)
             bg_t = torch.tensor(bg_idx, dtype=torch.long, device=device)
             model.ingest_documents(
-                all_doc_ids[bg_t], all_cue_pos[bg_t], all_end_pos[bg_t], pad_id=pad_id, clear_first=True
+                exp_doc_ids[bg_t], exp_cue_pos[bg_t], exp_end_pos[bg_t], pad_id=pad_id, clear_first=True
             )
 
         opt.zero_grad()
@@ -400,12 +438,16 @@ def train_nanolattice_model(
                     else:
                         dist_ids = dist_cue = dist_end = None
 
-                    # Differentiable episodic lattice write from raw source documents
+                    # Differentiable episodic lattice write from raw source documents (+ hop-2 guild rules!)
                     base_st = model.memory.blank_state(device=device, dtype=torch.float32)
                     if dist_ids is not None:
                         with torch.no_grad():
                             dk, dv = model.encode_source_kv(dist_ids, dist_cue, dist_end, pad_id=pad_id)
                         base_st = model.memory.write_functional(dk, dv, state=base_st, differentiable=False)
+                    if hop2_ids is not None:
+                        with torch.no_grad():
+                            hk, hv = model.encode_source_kv(hop2_ids, hop2_cue, hop2_end, pad_id=pad_id)
+                        base_st = model.memory.write_functional(hk, hv, state=base_st, differentiable=False)
                     w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
                     ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
                     ep_overlay = None
@@ -719,67 +761,154 @@ def run_seesaw_cycle(
     }
 
 
+def evaluate_by_domain(
+    model: BaseBenchModel,
+    bench: MultiDomainBenchmark,
+    facts: Sequence[FactItem],
+    *,
+    style: str,
+    device: torch.device,
+) -> dict[str, dict[str, float]]:
+    """Per-domain breakdown across science, api, 2-doc multihop, and procedural rules."""
+    out: dict[str, dict[str, float]] = {}
+    domains = sorted({f.domain for f in facts})
+    for dom in domains:
+        sub = [f for f in facts if f.domain == dom]
+        if sub:
+            out[dom] = evaluate_queries(model, bench, sub, style=style, device=device)
+    return out
+
+
 def run_opaque_merge_demo(
     model: NanoLatticeModel,
     bench: MultiDomainBenchmark,
     *,
     device: torch.device,
+    residual_merger_steps: int = 30,
 ) -> dict[str, Any]:
-    """Part 5: Independently build Expert A (Science) & Expert B (API) -> analytical DAG merge (zero replay!)."""
+    """Part 5: Disjoint (Science+API) AND High-Conflict Overlapping Expert Merges + Trained ResidualLatticeMerger."""
     pad_id = bench.tokenizer.pad_id
-    doc_a, cue_a, end_a = bench.encode_documents(bench.expert_a_facts, device=device)
-    doc_b, cue_b, end_b = bench.encode_documents(bench.expert_b_facts, device=device)
-    joint_facts = bench.expert_a_facts + bench.expert_b_facts
 
-    # Build Expert A and Expert B independently from their own raw source texts
-    mem_a = model.memory.clone_detached(blank=True)
-    mem_b = model.memory.clone_detached(blank=True)
-    model.ingest_documents(doc_a, cue_a, end_a, pad_id=pad_id, clear_first=True, target_memory=mem_a)
-    model.ingest_documents(doc_b, cue_b, end_b, pad_id=pad_id, clear_first=True, target_memory=mem_b)
+    def _run_pair(
+        facts_a: Sequence[FactItem],
+        facts_b: Sequence[FactItem],
+        *,
+        merger_mod: ResidualLatticeMerger | None = None,
+    ) -> dict[str, Any]:
+        doc_a, cue_a, end_a = bench.encode_documents(facts_a, device=device, expand_multihop=True)
+        doc_b, cue_b, end_b = bench.encode_documents(facts_b, device=device, expand_multihop=True)
+        joint_facts = list(facts_a) + list(facts_b)
 
-    # Analytical DAG pushdown merge vs naive mass-weighted average (ZERO source replay!)
-    mem_pushdown = merge_memories(mem_a, mem_b, pushdown=True)
-    mem_naive = merge_mass_weighted(mem_a, mem_b)
+        mem_a = model.memory.clone_detached(blank=True)
+        mem_b = model.memory.clone_detached(blank=True)
+        model.ingest_documents(doc_a, cue_a, end_a, pad_id=pad_id, clear_first=True, target_memory=mem_a)
+        model.ingest_documents(doc_b, cue_b, end_b, pad_id=pad_id, clear_first=True, target_memory=mem_b)
 
-    # Readout fidelity vs original single experts
-    with torch.no_grad():
-        ka, _ = model.encode_source_kv(doc_a, cue_a, end_a, pad_id=pad_id, detach_backbone=True)
-        kb, _ = model.encode_source_kv(doc_b, cue_b, end_b, pad_id=pad_id, detach_backbone=True)
-        ref_a = mem_a.read(ka).values.float()
-        ref_b = mem_b.read(kb).values.float()
-        push_cos = 0.5 * (
-            float(F.cosine_similarity(mem_pushdown.read(ka).values.float(), ref_a, dim=-1).mean().item())
-            + float(F.cosine_similarity(mem_pushdown.read(kb).values.float(), ref_b, dim=-1).mean().item())
-        )
-        naive_cos = 0.5 * (
-            float(F.cosine_similarity(mem_naive.read(ka).values.float(), ref_a, dim=-1).mean().item())
-            + float(F.cosine_similarity(mem_naive.read(kb).values.float(), ref_b, dim=-1).mean().item())
-        )
+        mem_pushdown = merge_memories(mem_a, mem_b, pushdown=True)
+        mem_naive = merge_mass_weighted(mem_a, mem_b)
+        mem_residual = merger_mod.merge(mem_a, mem_b) if merger_mod is not None else None
 
-    def eval_with_mem(mem_obj: Any) -> dict[str, Any]:
-        orig_mem = model.memory
-        model.memory = mem_obj
-        try:
-            ea = evaluate_queries(model, bench, bench.expert_a_facts, style="paraphrase_eval", device=device)
-            eb = evaluate_queries(model, bench, bench.expert_b_facts, style="paraphrase_eval", device=device)
-            ej = evaluate_queries(model, bench, joint_facts, style="paraphrase_eval", device=device)
-            return {"domain_a": ea, "domain_b": eb, "joint": ej}
-        finally:
-            model.memory = orig_mem
+        with torch.no_grad():
+            ka, _ = model.encode_source_kv(doc_a, cue_a, end_a, pad_id=pad_id, detach_backbone=True)
+            kb, _ = model.encode_source_kv(doc_b, cue_b, end_b, pad_id=pad_id, detach_backbone=True)
+            ref_a = mem_a.read(ka).values.float()
+            ref_b = mem_b.read(kb).values.float()
+            push_cos = 0.5 * (
+                float(F.cosine_similarity(mem_pushdown.read(ka).values.float(), ref_a, dim=-1).mean().item())
+                + float(F.cosine_similarity(mem_pushdown.read(kb).values.float(), ref_b, dim=-1).mean().item())
+            )
+            naive_cos = 0.5 * (
+                float(F.cosine_similarity(mem_naive.read(ka).values.float(), ref_a, dim=-1).mean().item())
+                + float(F.cosine_similarity(mem_naive.read(kb).values.float(), ref_b, dim=-1).mean().item())
+            )
+            res_cos = (
+                0.5
+                * (
+                    float(F.cosine_similarity(mem_residual.read(ka).values.float(), ref_a, dim=-1).mean().item())
+                    + float(F.cosine_similarity(mem_residual.read(kb).values.float(), ref_b, dim=-1).mean().item())
+                )
+                if mem_residual is not None
+                else None
+            )
 
-    return {
-        "expert_a_only": eval_with_mem(mem_a),
-        "expert_b_only": eval_with_mem(mem_b),
-        "naive_avg_merge": eval_with_mem(mem_naive),
-        "dag_pushdown_merge": eval_with_mem(mem_pushdown),
-        "readout_cosine_pushdown": round(push_cos, 4),
-        "readout_cosine_naive": round(naive_cos, 4),
-    }
+        def eval_with_mem(mem_obj: Any) -> dict[str, Any]:
+            orig_mem = model.memory
+            model.memory = mem_obj
+            try:
+                ea = evaluate_queries(model, bench, facts_a, style="paraphrase_eval", device=device)
+                eb = evaluate_queries(model, bench, facts_b, style="paraphrase_eval", device=device)
+                ej = evaluate_queries(model, bench, joint_facts, style="paraphrase_eval", device=device)
+                return {"domain_a": ea, "domain_b": eb, "joint": ej}
+            finally:
+                model.memory = orig_mem
+
+        out_d: dict[str, Any] = {
+            "expert_a_only": eval_with_mem(mem_a),
+            "expert_b_only": eval_with_mem(mem_b),
+            "naive_avg_merge": eval_with_mem(mem_naive),
+            "dag_pushdown_merge": eval_with_mem(mem_pushdown),
+            "readout_cosine_pushdown": round(push_cos, 4),
+            "readout_cosine_naive": round(naive_cos, 4),
+        }
+        if mem_residual is not None and res_cos is not None:
+            out_d["trained_residual_merger"] = eval_with_mem(mem_residual)
+            out_d["readout_cosine_residual"] = round(res_cos, 4)
+        return out_d
+
+    # Train ResidualLatticeMerger strictly on disjoint merge_train_{a,b} high-conflict pairs (zero eval leakage!)
+    merger = ResidualLatticeMerger(
+        value_dim=model.lattice_config.value_dim,
+        num_levels=model.memory.num_levels,
+        hidden_dim=min(256, max(128, model.lattice_config.value_dim)),
+    ).to(device)
+    if residual_merger_steps > 0 and bench.merge_train_a_facts and bench.merge_train_b_facts:
+        tr_doc_a, tr_cue_a, tr_end_a = bench.encode_documents(bench.merge_train_a_facts, device=device)
+        tr_doc_b, tr_cue_b, tr_end_b = bench.encode_documents(bench.merge_train_b_facts, device=device)
+        tr_mem_a = model.memory.clone_detached(blank=True)
+        tr_mem_b = model.memory.clone_detached(blank=True)
+        model.ingest_documents(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, clear_first=True, target_memory=tr_mem_a)
+        model.ingest_documents(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, clear_first=True, target_memory=tr_mem_b)
+
+        with torch.no_grad():
+            tr_ka, _ = model.encode_source_kv(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, detach_backbone=True)
+            tr_kb, _ = model.encode_source_kv(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, detach_backbone=True)
+            tr_ref_a = tr_mem_a.read(tr_ka).values.detach().float()
+            tr_ref_b = tr_mem_b.read(tr_kb).values.detach().float()
+            all_tr_k = torch.cat([tr_ka.reshape(-1, tr_ka.shape[-1]), tr_kb.reshape(-1, tr_kb.shape[-1])], dim=0)
+            all_tr_ref = torch.cat([tr_ref_a.reshape(-1, tr_ref_a.shape[-1]), tr_ref_b.reshape(-1, tr_ref_b.shape[-1])], dim=0)
+
+        m_opt = torch.optim.AdamW(merger.parameters(), lr=3e-3, weight_decay=1e-4)
+        base_m, base_levels = merger.prepare_overlay_base(tr_mem_a, tr_mem_b)
+        merger.train()
+        for _ in range(int(residual_merger_steps)):
+            m_opt.zero_grad()
+            ov = merger.compute_overlay_from_base(base_levels)
+            pred = base_m.read(all_tr_k, sparse_overlay=ov).values.float()
+            loss_m = F.mse_loss(pred, all_tr_ref) + 0.5 * (1.0 - F.cosine_similarity(pred, all_tr_ref, dim=-1)).mean()
+            loss_m.backward()
+            torch.nn.utils.clip_grad_norm_(merger.parameters(), 1.0)
+            m_opt.step()
+        merger.eval()
+
+    # 1. Disjoint domain merge (Science + API)
+    disjoint_res = _run_pair(bench.expert_a_facts, bench.expert_b_facts, merger_mod=merger)
+    # 2. High-conflict overlapping merge (50% shared entities, colliding coarse/mid nodes, ZERO replay!)
+    conflict_res = _run_pair(bench.conflict_expert_a_facts, bench.conflict_expert_b_facts, merger_mod=merger)
+    disjoint_res["high_conflict"] = conflict_res
+    return disjoint_res
 
 
 def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
-    """Task Suite B: Real-text causal chunk-level LM comparison across all 4 models."""
-    shard = TextShardBenchmark(args.text_file, seq_len=min(128, PRESETS[args.preset]["max_seq_len"]))  # type: ignore[arg-type]
+    """Task Suite B: Real pretraining text/BPE LM mode (ClimbMix/FineWeb) with persistent corpus KB & rare-entity recall."""
+    text_path = Path(args.text_file) if args.text_file else fetch_hf_text_shard(args.hf_dataset)
+    seq_len = min(128, int(PRESETS[args.preset]["max_seq_len"]))
+    shard = RealTextShardBenchmark(
+        text_path,
+        seq_len=seq_len,
+        tokenizer=args.tokenizer,
+        max_tokens=args.max_tokens,
+        compact_vocab=args.compact_vocab,
+    )
     preset_kw = dict(PRESETS[args.preset])
     lm_cfg = NanoLMConfig(vocab_size=shard.vocab_size, **preset_kw)  # type: ignore[arg-type]
     depths = _parse_depths(args.mem_depths)
@@ -791,7 +920,7 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
 
     models: dict[str, BaseBenchModel] = {
         "NoKB": NoKBModel(lm_cfg),
-        "Engram": EngramBaseline(lm_cfg, table_size=4096, num_heads=4, ngram_dim=32),
+        "Engram": EngramBaseline(lm_cfg, table_size=8192, num_heads=4, ngram_dim=32),
         "ProductKey": ProductKeyBaseline(lm_cfg, subkey_count=64, key_dim=key_dim, value_dim=val_dim, top_k=16),
         "NanoLattice": NanoLatticeModel(
             lm_cfg,
@@ -819,8 +948,14 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
         models = {"NanoLattice": models["NanoLattice"]}
 
     amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    corpus_n = max(0, int(args.corpus_chunks))
     results: dict[str, Any] = {}
     for name, m in models.items():
+        print(
+            f"[text-bench] Training {name} ({_fmt_params(m.active_param_count())} active / "
+            f"{_fmt_params(m.stored_memory_param_count())} mem | vocab={shard.vocab_size}, tok={shard.tokenizer_name}) ...",
+            flush=True,
+        )
         rng = random.Random(args.seed)
         m.to(device)
         m.train()
@@ -828,37 +963,43 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
         large_scale_mode = isinstance(m, NanoLatticeModel) and (
             m.memory.config.total_value_params() > 64_000_000 or bool(m.memory._mmap_tables)
         )
-        sparse_updater = (
-            SparseNodeRMSUpdater(m.memory, lr=2e-2, anchor_weight=0.01, capture_anchor=False)
-            if large_scale_mode and isinstance(m, NanoLatticeModel)
-            else None
-        )
-        if isinstance(m, NanoLatticeModel) and (large_scale_mode or args.corpus_chunks > 0):
-            c_chunks = shard.sample_corpus_chunks("train", max(64, args.corpus_chunks), rng, device=device)
+        if isinstance(m, NanoLatticeModel) and (large_scale_mode or corpus_n > 0):
+            c_chunks = shard.build_corpus_chunks("train", max(64, corpus_n), device=device)
             m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
         t0 = time.perf_counter()
         for step in range(args.steps):
             lr_s = trapezoidal_lr_scale(step, args.steps)
             opt.set_lr_scale(lr_s)
+            if (
+                isinstance(m, NanoLatticeModel)
+                and (large_scale_mode or corpus_n > 0)
+                and step > 0
+                and args.rebuild_every > 0
+                and step % args.rebuild_every == 0
+            ):
+                c_chunks = shard.build_corpus_chunks("train", max(64, corpus_n), device=device)
+                m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
+
             prev_c, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
             opt.zero_grad()
-            leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = [] if large_scale_mode else None
             with _autocast_ctx(device, amp_dt):
                 if isinstance(m, NanoLatticeModel):
-                    if not large_scale_mode:
-                        h_prev = m.backbone.encode_hidden(prev_c)
-                        mid_i = prev_c.shape[1] // 2
-                        wk, wv = m.source_writer(
-                            h_prev[:, :mid_i].mean(dim=1),
-                            h_prev[:, mid_i:].mean(dim=1),
-                            mq_projector=m.mq_projector,
-                        )
+                    h_prev = m.backbone.encode_hidden(prev_c)
+                    mid_i = prev_c.shape[1] // 2
+                    wk, wv = m.source_writer(
+                        h_prev[:, :mid_i].mean(dim=1),
+                        h_prev[:, mid_i:].mean(dim=1),
+                        mq_projector=m.mq_projector,
+                    )
+                    if large_scale_mode or corpus_n > 0:
+                        # O(U) differentiable SparseLatticeOverlay merged live on top of persistent corpus KB!
+                        ov = m.memory.write_sparse_overlay(wk, wv, differentiable=True)
+                        out = m(inp, tgt, kb_dropout=0.1, sparse_overlay=ov)
+                    else:
                         ep_st = m.memory.write_functional(
                             wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=True
                         )
                         out = m(inp, tgt, kb_dropout=0.1, kb_state=ep_st)
-                    else:
-                        out = m(inp, tgt, kb_dropout=0.1, sparse_leaves=leaves)
                     assert out.loss is not None
                     loss = out.loss + 0.05 * out.aux_loss
                 else:
@@ -868,49 +1009,71 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
             loss.backward()
             opt.clip_grad_norm_(1.0)
             opt.step()
-            if sparse_updater is not None and leaves:
-                sparse_updater.step_leaves(leaves, lr_scale=lr_s)
         _sync_device(device)
         step_ms = ((time.perf_counter() - t0) * 1000.0) / max(args.steps, 1)
 
         m.eval()
         val_rng = random.Random(args.seed + 999)
-        if isinstance(m, NanoLatticeModel) and (large_scale_mode or args.corpus_chunks > 0):
-            v_chunks = shard.sample_corpus_chunks("val", max(64, args.corpus_chunks), val_rng, device=device)
+        if isinstance(m, NanoLatticeModel) and (large_scale_mode or corpus_n > 0):
+            # Ingest persistent held-out rolling corpus chunks (strictly causal prefix of val stream!)
+            v_chunks = shard.build_corpus_chunks("val", max(64, corpus_n), device=device)
             m.ingest_documents(v_chunks, pad_id=-1, clear_first=True)
-        val_losses: list[float] = []
+        total_loss_sum = 0.0
+        total_toks = 0
+        rare_loss_sum = 0.0
+        rare_toks = 0
         with torch.no_grad():
             for _ in range(16):
                 prev_c, inp, tgt = shard.sample_batch("val", args.batch_size, val_rng, device=device)
                 with _autocast_ctx(device, amp_dt):
                     if isinstance(m, NanoLatticeModel):
-                        if not large_scale_mode:
-                            h_prev = m.backbone.encode_hidden(prev_c)
-                            mid_i = prev_c.shape[1] // 2
-                            wk, wv = m.source_writer(
-                                h_prev[:, :mid_i].mean(dim=1),
-                                h_prev[:, mid_i:].mean(dim=1),
-                                mq_projector=m.mq_projector,
-                            )
+                        h_prev = m.backbone.encode_hidden(prev_c)
+                        mid_i = prev_c.shape[1] // 2
+                        wk, wv = m.source_writer(
+                            h_prev[:, :mid_i].mean(dim=1),
+                            h_prev[:, mid_i:].mean(dim=1),
+                            mq_projector=m.mq_projector,
+                        )
+                        if large_scale_mode or corpus_n > 0:
+                            ov = m.memory.write_sparse_overlay(wk, wv, differentiable=False)
+                            out = m(inp, tgt, sparse_overlay=ov)
+                        else:
                             ep_st = m.memory.write_functional(
                                 wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=False
                             )
                             out = m(inp, tgt, kb_state=ep_st)
-                        else:
-                            out = m(inp, tgt)
                     else:
                         out = m(inp, tgt)
-                assert out.loss is not None
-                val_losses.append(float(out.loss.item()))
-        val_nll = sum(val_losses) / max(len(val_losses), 1)
+                logits_f = out.logits.float()
+                per_tok = F.cross_entropy(
+                    logits_f.reshape(-1, logits_f.shape[-1]), tgt.reshape(-1), reduction="none"
+                ).reshape_as(tgt)
+                total_loss_sum += float(per_tok.sum().item())
+                total_toks += int(tgt.numel())
+                r_mask = shard.rare_token_mask(tgt)
+                if bool(r_mask.any().item()):
+                    rare_loss_sum += float(per_tok[r_mask].sum().item())
+                    rare_toks += int(r_mask.sum().item())
+        val_nll = total_loss_sum / max(total_toks, 1)
+        rare_nll = rare_loss_sum / max(rare_toks, 1) if rare_toks > 0 else val_nll
         results[name] = {
             "active_params": m.active_param_count(),
             "stored_memory_params": m.stored_memory_param_count(),
             "val_nll": round(val_nll, 4),
             "val_ppl": round(math.exp(min(val_nll, 20.0)), 2),
+            "val_bpb": round(shard.nll_to_bpb(val_nll), 4),
+            "rare_entity_nll": round(rare_nll, 4),
+            "rare_entity_ppl": round(math.exp(min(rare_nll, 20.0)), 2),
+            "rare_tokens_eval": rare_toks,
             "step_ms": round(step_ms, 2),
         }
-    return {"mode": "text_shard", "text_file": str(args.text_file), "preset": args.preset, "results": results}
+    return {
+        "mode": "text_shard",
+        "shard": shard.summary(),
+        "corpus_chunks": corpus_n,
+        "preset": args.preset,
+        "results": results,
+    }
 
 
 def format_markdown_report(report: dict[str, Any]) -> str:
@@ -990,37 +1153,60 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     )
     lines.append("")
 
-    # Part 5: Opaque Multi-Expert Merge
+    # Part 5: Opaque Multi-Expert Merge (Disjoint + High-Conflict Overlapping + Trained ResidualLatticeMerger)
     mg = report["opaque_merge"]
-    lines.append("## 4. Opaque Multi-Expert Merge (Expert A Science + Expert B API, Zero Source Replay)")
-    lines.append("| Lattice | Domain A NLL (EM) | Domain B NLL (EM) | Joint A+B NLL (EM) |")
-    lines.append("|---|---:|---:|---:|")
-    for label, key in (
-        ("Expert A only (Science)", "expert_a_only"),
-        ("Expert B only (API)", "expert_b_only"),
-        ("Naive Avg Merge (`pushdown=False`)", "naive_avg_merge"),
-        ("**Analytical DAG Merge (`pushdown=True`)**", "dag_pushdown_merge"),
+    lines.append("## 4. Opaque Multi-Expert Merge (Zero Source Replay)")
+    for section_title, block in (
+        ("### 4a. Disjoint Domains (Expert A Science + Expert B API)", mg),
+        ("### 4b. High-Conflict Overlapping Entities (50% Shared Entities, Colliding Coarse Nodes)", mg.get("high_conflict")),
     ):
-        r = mg[key]
-        lines.append(
-            f"| {label} | {r['domain_a']['nll']:.3f} ({r['domain_a']['exact_acc'] * 100:.1f}%) | "
-            f"{r['domain_b']['nll']:.3f} ({r['domain_b']['exact_acc'] * 100:.1f}%) | "
-            f"{r['joint']['nll']:.3f} ({r['joint']['exact_acc'] * 100:.1f}%) |"
+        if not block:
+            continue
+        lines.append(section_title)
+        lines.append("| Lattice | Domain A NLL (EM) | Domain B NLL (EM) | Joint A+B NLL (EM) |")
+        lines.append("|---|---:|---:|---:|")
+        rows_spec = [
+            ("Expert A only", "expert_a_only"),
+            ("Expert B only", "expert_b_only"),
+            ("Naive Avg Merge (`pushdown=False`)", "naive_avg_merge"),
+            ("**Analytical DAG Merge (`pushdown=True`)**", "dag_pushdown_merge"),
+        ]
+        if "trained_residual_merger" in block:
+            rows_spec.append(("**DAG Pushdown + Trained `ResidualLatticeMerger`**", "trained_residual_merger"))
+        for label, key in rows_spec:
+            r = block[key]
+            lines.append(
+                f"| {label} | {r['domain_a']['nll']:.3f} ({r['domain_a']['exact_acc'] * 100:.1f}%) | "
+                f"{r['domain_b']['nll']:.3f} ({r['domain_b']['exact_acc'] * 100:.1f}%) | "
+                f"{r['joint']['nll']:.3f} ({r['joint']['exact_acc'] * 100:.1f}%) |"
+            )
+        cos_line = (
+            f"\nReadout fidelity vs single experts: **DAG pushdown cosine `{block['readout_cosine_pushdown']:.4f}`** "
+            f"vs naive `{block['readout_cosine_naive']:.4f}`"
         )
-    lines.append(
-        f"\nReadout fidelity vs single experts: **DAG pushdown cosine `{mg['readout_cosine_pushdown']:.4f}`** "
-        f"vs naive average `{mg['readout_cosine_naive']:.4f}`."
-    )
+        if "readout_cosine_residual" in block:
+            cos_line += f" | **Trained `ResidualLatticeMerger` cosine `{block['readout_cosine_residual']:.4f}`**"
+        lines.append(cos_line + ".\n")
+
+    if "by_domain" in report:
+        lines.append("## 5. Per-Domain Paraphrase Breakdown (Science / API / 2-Doc Multi-Hop / Procedural Rules)")
+        lines.append("| Domain | Paraphrase NLL | Token Acc | Exact Match |")
+        lines.append("|---|---:|---:|---:|")
+        for dom, row in report["by_domain"].items():
+            lines.append(
+                f"| `{dom}` | {row['nll']:.4f} | {row['tok_acc'] * 100:.1f}% | {row['exact_acc'] * 100:.1f}% |"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
 def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute the full 5-part showcase (or Task Suite B text-shard LM mode)."""
+    """Execute the full 5-part showcase (or Task Suite B real-text BPE shard LM mode)."""
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = _resolve_device(args.device)
 
-    if args.text_file:
+    if args.text_file or args.hf_dataset:
         report = run_text_shard_mode(args, device)
         if args.out_json:
             Path(args.out_json).write_text(json.dumps(report, indent=2) + "\n")
@@ -1079,8 +1265,8 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
     models["NanoLattice"] = nano_lattice
 
     head_to_head: dict[str, Any] = {}
-    train_doc_ids, train_cue, train_end = bench.encode_documents(bench.train_facts, device=device)
-    hs_doc_ids, hs_cue, hs_end = bench.encode_documents(bench.hotswap_facts, device=device)
+    train_doc_ids, train_cue, train_end = bench.encode_documents(bench.train_facts, device=device, expand_multihop=True)
+    hs_doc_ids, hs_cue, hs_end = bench.encode_documents(bench.hotswap_facts, device=device, expand_multihop=True)
     eval_train_facts = bench.train_facts[: min(len(bench.train_facts), 512)]
     pad_id = bench.tokenizer.pad_id
 
@@ -1146,6 +1332,7 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
 
     print("[bench] Running Part 3b: Per-channel leave-one-out ablation (all 5 channels) ...", flush=True)
     ablation_res = run_channel_ablation(nano_lattice, bench, eval_train_facts, device=device)
+    by_domain_res = evaluate_by_domain(nano_lattice, bench, eval_train_facts, style="paraphrase_eval", device=device)
 
     print("[bench] Running Part 4: 2-Phase Data-Reproducible Seesaw Cycle ...", flush=True)
     seesaw_res = run_seesaw_cycle(
@@ -1158,8 +1345,10 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
         seed=args.seed + 17,
     )
 
-    print("[bench] Running Part 5: Opaque Multi-Expert Merge Demo ...", flush=True)
-    merge_res = run_opaque_merge_demo(nano_lattice, bench, device=device)
+    print("[bench] Running Part 5: Disjoint + High-Conflict Opaque Merge & ResidualLatticeMerger ...", flush=True)
+    merge_res = run_opaque_merge_demo(
+        nano_lattice, bench, device=device, residual_merger_steps=args.residual_merger_steps
+    )
 
     report: dict[str, Any] = {
         "meta": {
@@ -1184,6 +1373,7 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
             "seed": args.seed,
         },
         "head_to_head": head_to_head,
+        "by_domain": by_domain_res,
         "counterfactual": cf_res,
         "channel_ablation": ablation_res,
         "seesaw": seesaw_res,
@@ -1229,8 +1419,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--n-expert-facts", type=int, default=192)
     ap.add_argument("--seesaw-phase1-steps", type=int, default=24)
     ap.add_argument("--seesaw-phase2-steps", type=int, default=60)
-    ap.add_argument("--text-file", default=None, help="Optional plain-text / .npy / .bin / .pt shard for Task Suite B real-text LM mode")
-    ap.add_argument("--corpus-chunks", type=int, default=0, help="Optional number of persistent corpus chunks to ingest into the lattice in --text-file mode")
+    ap.add_argument("--residual-merger-steps", type=int, default=30, help="Training steps for ResidualLatticeMerger on disjoint high-conflict pairs")
+    ap.add_argument("--text-file", default=None, help="Optional .txt/.parquet/.jsonl/.bin/.npy/.pt shard for Task Suite B real-text BPE LM mode")
+    ap.add_argument("--hf-dataset", default=None, help=f"Auto-fetch 1 real pretraining shard from HuggingFace ({', '.join(sorted(HF_DATASET_PRESETS))} or repo:file)")
+    ap.add_argument("--tokenizer", default="gpt2", help="Tokenizer for --text-file/--hf-dataset: gpt2 | cl100k_base | o200k_base | bytes")
+    ap.add_argument("--max-tokens", type=int, default=400_000, help="Max tokens to load in --text-file/--hf-dataset mode")
+    ap.add_argument("--compact-vocab", action="store_true", help="Remap shard active tokens into a compact vocab for tiny-model experiments")
+    ap.add_argument("--corpus-chunks", type=int, default=0, help="Number of persistent multi-thousand rolling corpus chunks to ingest into the lattice in text mode")
     ap.add_argument("--skip-baselines", action="store_true", help="Skip NoKB/Engram/ProductKey for fast NanoLattice iteration")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-json", default=None, help="Optional path to write machine-readable JSON results")
