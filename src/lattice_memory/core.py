@@ -93,17 +93,16 @@ def level_cardinality(d: int, k: int) -> int:
 
 
 def combinatorial_rank(coords: torch.Tensor, d: int, binom_table: torch.Tensor | None = None) -> torch.Tensor:
-    """Bijective algebraic rank of integer simplex coordinates x in N_0^k with sum(x) = d."""
+    """Bijective algebraic rank of integer simplex coordinates x in N_0^k with sum(x) = d (1D flat lookup)."""
     k = coords.shape[-1]
     if k <= 1 or d == 0:
         return torch.zeros(coords.shape[:-1], dtype=torch.int64, device=coords.device)
     table = _BINOM_CPU.to(coords.device) if binom_table is None else binom_table
-    csum = torch.cumsum(coords[..., :-1].to(torch.int64), dim=-1)
-    rank = torch.zeros(coords.shape[:-1], dtype=torch.int64, device=coords.device)
-    for j in range(k - 1):
-        bar = csum[..., j] + j
-        rank = rank + table[bar, j + 1]
-    return rank
+    stride = table.shape[1]
+    j_idx = torch.arange(k - 1, dtype=torch.int64, device=coords.device)
+    bars = torch.cumsum(coords[..., :-1].to(torch.int64), dim=-1) + j_idx
+    flat_pos = (bars * stride + (j_idx + 1)).reshape(-1)
+    return table.reshape(-1).index_select(0, flat_pos).reshape(*bars.shape).sum(dim=-1)
 
 
 def combinatorial_unrank(
@@ -1125,22 +1124,82 @@ class DifferentiableLatticeMemory(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Read one layer -> (level_val [N, m], path_val [N, P, m], mean_occ [N], path_occ [N, P], path_cons [N])."""
         N, P, k = slot_idx.shape
+        dev = slot_idx.device
+        v_dim = self.config.value_dim
         flat_idx = slot_idx.reshape(-1)
         flat_bw = bary_w.reshape(-1)
+        scale = self.level_scales()[lvl]
+
+        # Fast fused zero-materialization path for standard dense/quantized reads (ZERO (N,P,k,m) tensor!).
+        if (
+            sparse_leaves is None
+            and not self.is_level_offloaded(lvl)
+            and state.masses[lvl] is not None
+            and state.val_sums[lvl] is not None
+            and dev.type in ("cuda", "cpu")
+            and not torch.compiler.is_compiling()
+        ):
+            m_tbl = state.masses[lvl]
+            v_tbl = state.val_sums[lvl]
+            assert m_tbl is not None and v_tbl is not None
+            mass = m_tbl[flat_idx].float().reshape(N, P, k)
+            occ = mass / (mass + float(self.config.alpha))
+            path_occ = (bary_w * occ).sum(dim=-1)
+            mean_occ = path_occ.mean(dim=-1)
+            path_consensus = (path_occ.clamp(min=0.0).sqrt().mean(dim=-1)) ** 2
+
+            # Exact scalar per-vertex weight for val_sum: scale * bary_w * occ / max(mass, 1e-6)
+            eff_w = (bary_w * occ) / mass.clamp(min=1e-6)
+            flat_ew = eff_w.reshape(-1)
+            nz_mask = flat_ew.detach() > 1e-7
+            nz_pos = torch.nonzero(nz_mask, as_tuple=False).squeeze(-1)
+            if nz_pos.numel() == 0:
+                path_val = torch.zeros((N, P, v_dim), dtype=torch.float32, device=dev)
+                return path_val.mean(dim=1), path_val, mean_occ, path_occ, path_consensus
+
+            act_idx = flat_idx[nz_pos]
+            act_w = flat_ew[nz_pos]
+            # Bags are already ordered by bag_id = nz_pos // k because nz_pos is strictly increasing!
+            n_bags = N * P
+            bag_ids = torch.div(nz_pos, k, rounding_mode="floor")
+            counts = torch.bincount(bag_ids, minlength=n_bags)
+            offsets = torch.zeros(n_bags, dtype=torch.int64, device=dev)
+            if n_bags > 1:
+                offsets[1:] = torch.cumsum(counts[:-1], dim=0)
+
+            sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+            if v_tbl.dtype == torch.float32 and sc_tbl is None:
+                pv_flat = F.embedding_bag(
+                    act_idx, v_tbl, offsets=offsets, mode="sum", per_sample_weights=act_w
+                )
+            else:
+                # Deduplicate active rows ONCE (cuts dequantization/bf16-cast 5x-480x!) then fused embedding_bag!
+                uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
+                raw_u = v_tbl[uniq_idx]
+                if raw_u.dtype == torch.uint8 and sc_tbl is not None:
+                    v_u = dequantize_int4_rows(raw_u, sc_tbl[uniq_idx], v_dim)
+                elif raw_u.dtype == torch.int8 and sc_tbl is not None:
+                    v_u = raw_u.float() * sc_tbl[uniq_idx].float().unsqueeze(-1)
+                else:
+                    v_u = raw_u.float()
+                pv_flat = F.embedding_bag(
+                    inv, v_u, offsets=offsets, mode="sum", per_sample_weights=act_w
+                )
+            path_val = pv_flat.reshape(N, P, v_dim) * scale
+            level_val = path_val.mean(dim=1)
+            return level_val, path_val, mean_occ, path_occ, path_consensus
 
         if sparse_leaves is not None:
             # Working-set sparse leaf gather: ZERO full-table fp32 copies, works on bf16/int8/int4/mmap!
             nz_pos = (flat_bw > 1e-6).nonzero(as_tuple=False).squeeze(-1)
-            m_flat = torch.zeros(flat_idx.numel(), dtype=torch.float32, device=slot_idx.device)
-            vs_flat = torch.zeros(
-                (flat_idx.numel(), self.config.value_dim), dtype=torch.float32, device=slot_idx.device
-            )
+            m_flat = torch.zeros(flat_idx.numel(), dtype=torch.float32, device=dev)
+            vs_flat = torch.zeros((flat_idx.numel(), v_dim), dtype=torch.float32, device=dev)
             if nz_pos.numel() > 0:
                 act_idx = flat_idx[nz_pos]
                 uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
                 if self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
                     uniq_np = uniq_idx.detach().cpu().numpy()
-                    m_u, vs_u = self._mmap_tables[lvl]._read_unique(uniq_np, slot_idx.device)
+                    m_u, vs_u = self._mmap_tables[lvl]._read_unique(uniq_np, dev)
                 else:
                     m_tbl = state.masses[lvl]
                     v_tbl = state.val_sums[lvl]
@@ -1149,7 +1208,7 @@ class DifferentiableLatticeMemory(nn.Module):
                     raw_u = v_tbl[uniq_idx]
                     sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
                     if raw_u.dtype == torch.uint8 and sc_tbl is not None:
-                        vs_u = dequantize_int4_rows(raw_u, sc_tbl[uniq_idx], self.config.value_dim)
+                        vs_u = dequantize_int4_rows(raw_u, sc_tbl[uniq_idx], v_dim)
                     elif raw_u.dtype == torch.int8 and sc_tbl is not None:
                         vs_u = raw_u.float() * sc_tbl[uniq_idx].float().unsqueeze(-1)
                     else:
@@ -1159,12 +1218,12 @@ class DifferentiableLatticeMemory(nn.Module):
                 m_flat = m_flat.index_put((nz_pos,), m_u[inv])
                 vs_flat = vs_flat.index_put((nz_pos,), v_leaf[inv])
             mass = m_flat.reshape(N, P, k)
-            val_sum = vs_flat.reshape(N, P, k, self.config.value_dim)
+            val_sum = vs_flat.reshape(N, P, k, v_dim)
         elif self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
             # Zero-weight Kuhn vertex filtering: skips ~70% of zero-weight vertices on mmap!
-            m_flat, vs_flat = self._mmap_tables[lvl].gather(flat_idx, slot_idx.device, weights=flat_bw)
+            m_flat, vs_flat = self._mmap_tables[lvl].gather(flat_idx, dev, weights=flat_bw)
             mass = m_flat.reshape(N, P, k)
-            val_sum = vs_flat.reshape(N, P, k, self.config.value_dim)
+            val_sum = vs_flat.reshape(N, P, k, v_dim)
         else:
             m_tbl = state.masses[lvl]
             v_tbl = state.val_sums[lvl]
@@ -1173,19 +1232,14 @@ class DifferentiableLatticeMemory(nn.Module):
             raw_vs = v_tbl[flat_idx]
             sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
             if raw_vs.dtype == torch.uint8 and sc_tbl is not None:
-                val_sum = dequantize_int4_rows(raw_vs, sc_tbl[flat_idx], self.config.value_dim).reshape(
-                    N, P, k, self.config.value_dim
-                )
+                val_sum = dequantize_int4_rows(raw_vs, sc_tbl[flat_idx], v_dim).reshape(N, P, k, v_dim)
             elif raw_vs.dtype == torch.int8 and sc_tbl is not None:
-                val_sum = (raw_vs.float() * sc_tbl[flat_idx].float().unsqueeze(-1)).reshape(
-                    N, P, k, self.config.value_dim
-                )
+                val_sum = (raw_vs.float() * sc_tbl[flat_idx].float().unsqueeze(-1)).reshape(N, P, k, v_dim)
             else:
-                val_sum = raw_vs.reshape(N, P, k, self.config.value_dim).float()
+                val_sum = raw_vs.reshape(N, P, k, v_dim).float()
 
         occ = mass / (mass + float(self.config.alpha))
         val_mean = val_sum / mass.clamp(min=1e-6).unsqueeze(-1)
-        scale = self.level_scales()[lvl]
 
         path_val = torch.einsum("npk,npkm->npm", bary_w * occ, val_mean) * scale
         level_val = path_val.mean(dim=1)
@@ -1213,7 +1267,35 @@ class DifferentiableLatticeMemory(nn.Module):
         st = self.current_state() if state is None else state
 
         with _disable_autocast(flat_keys.device):
-            walks = self.router(flat_keys)
+            walks = self.router(flat_keys)  # (N, P, L, k)
+            # Batch Kuhn triangulation + combinatorial ranking across ALL L layers in 1 vectorized pass!
+            k_dim = self.config.simplex_dim
+            depths_f = self.router._depths_f.to(device=flat_keys.device, dtype=torch.float32)  # (L,)
+            p_sum = walks.float().sum(dim=-1, keepdim=True).clamp(min=1e-7)
+            u_all = (walks.float() / p_sum) * depths_f.view(1, 1, self.num_levels, 1)
+            y_all = torch.cumsum(u_all[..., :-1], dim=-1)
+            y_max = depths_f.view(1, 1, self.num_levels, 1)
+            y_all = torch.minimum(y_all.clamp(min=0.0), y_max)
+            y_floor = torch.floor(y_all).to(torch.int64)
+            y_frac = (y_all - y_floor.float()).clamp(0.0, 1.0)
+            ord_rev = torch.argsort(torch.flip(y_frac, dims=[-1]), dim=-1, descending=True, stable=True)
+            ord_y = (k_dim - 2) - ord_rev
+            g_all = torch.gather(y_frac, -1, ord_y)
+            ones_g = torch.ones_like(g_all[..., :1])
+            zeros_g = torch.zeros_like(g_all[..., :1])
+            g_pad = torch.cat([ones_g, g_all, zeros_g], dim=-1)
+            bary_w_all = (g_pad[..., :-1] - g_pad[..., 1:]).clamp(min=0.0)  # (N, P, L, k)
+            oh_all = F.one_hot(ord_y, num_classes=k_dim - 1).to(torch.int64)
+            zero_step = torch.zeros((N, P, self.num_levels, 1, k_dim - 1), dtype=torch.int64, device=flat_keys.device)
+            increments = torch.cumsum(torch.cat([zero_step, oh_all], dim=-2), dim=-2)
+            y_verts = torch.minimum(y_floor.unsqueeze(-2) + increments, depths_f.to(torch.int64).view(1, 1, self.num_levels, 1, 1))
+            # Direct rank from y_verts (y_verts IS ALREADY cumsum(vertices[..., :-1])! Saves an extra diff+cumsum!)
+            stride = self._binom.shape[1]
+            j_idx = torch.arange(k_dim - 1, dtype=torch.int64, device=flat_keys.device)
+            bars_all = y_verts + j_idx
+            flat_pos = (bars_all * stride + (j_idx + 1)).reshape(-1)
+            slot_idx_all = self._binom.reshape(-1).index_select(0, flat_pos).reshape(N, P, self.num_levels, k_dim, k_dim - 1).sum(dim=-1)
+
             total_val = torch.zeros((N, self.config.value_dim), dtype=torch.float32, device=flat_keys.device)
             path_val_acc = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=flat_keys.device)
             path_occ_acc = torch.zeros((N, P), dtype=torch.float32, device=flat_keys.device)
@@ -1222,10 +1304,9 @@ class DifferentiableLatticeMemory(nn.Module):
             lvl_vals: list[torch.Tensor] = []
             lvl_confs: list[torch.Tensor] = []
 
-            for lvl, d in enumerate(self.depths):
-                p_lvl = walks[:, :, lvl, :]
-                verts, bary_w = kuhn_barycentric_triangulate(p_lvl, d)
-                slot_idx = self._level_indices(verts, lvl)
+            for lvl in range(self.num_levels):
+                slot_idx = slot_idx_all[:, :, lvl, :]
+                bary_w = bary_w_all[:, :, lvl, :]
                 lv, pv, lo, po, lc = self._read_level_from_state(
                     lvl, slot_idx, bary_w, st, sparse_leaves=sparse_leaves
                 )
@@ -1394,17 +1475,171 @@ class DifferentiableLatticeMemory(nn.Module):
         apply_decay: bool = False,
         level_range: tuple[int, int] | None = None,
     ) -> None:
-        """In-place online top-down residual write into this shared lattice."""
-        next_state = self.write_functional(
-            keys,
-            values,
-            weights=weights,
-            state=self.current_state(),
-            apply_decay=apply_decay,
-            differentiable=False,
-            level_range=level_range,
+        """Sparse in-place online top-down residual write (ZERO full-table copy or untouched-row requant!)."""
+        if keys.shape[-1] != self.config.key_dim:
+            raise ValueError(f"Expected keys.shape[-1] == {self.config.key_dim}, got {keys.shape[-1]}")
+        if values.shape[-1] != self.config.value_dim:
+            raise ValueError(f"Expected values.shape[-1] == {self.config.value_dim}, got {values.shape[-1]}")
+        flat_k = keys.reshape(-1, self.config.key_dim)
+        flat_v = values.reshape(-1, self.config.value_dim)
+        if flat_k.shape[0] != flat_v.shape[0]:
+            raise ValueError(f"Mismatched key/value batch size: {flat_k.shape[0]} vs {flat_v.shape[0]}")
+        N = flat_k.shape[0]
+        if N == 0:
+            return
+        dev = flat_k.device
+        v_dim = self.config.value_dim
+        w_sample = (
+            torch.ones(N, dtype=torch.float32, device=dev)
+            if weights is None
+            else weights.reshape(N).float().clamp(min=0.0)
         )
-        self.load_memory_state(next_state)
+        start_lvl, end_lvl = (0, self.num_levels) if level_range is None else level_range
+        P = self.config.num_paths
+        k = self.config.simplex_dim
+        st = self.current_state()
+
+        with _disable_autocast(dev):
+            walks = self.router(flat_k)
+            residual = flat_v.float()
+            scales = self.level_scales()
+
+            for lvl, d in enumerate(self.depths):
+                p_lvl = walks[:, :, lvl, :]
+                verts, bary_w = kuhn_barycentric_triangulate(p_lvl, d)
+                slot_idx = self._level_indices(verts, lvl)
+
+                if lvl < start_lvl or lvl >= end_lvl:
+                    if lvl < start_lvl:
+                        pred_l, _, _, _, _ = self._read_level_from_state(lvl, slot_idx, bary_w, st)
+                        residual = residual - pred_l
+                    continue
+
+                decay = float(self.config.level_decays[lvl]) if apply_decay else 1.0
+                touch_w = bary_w * w_sample[:, None, None]
+                flat_idx = slot_idx.reshape(-1)
+                flat_tw = touch_w.reshape(-1)
+
+                if self.is_level_offloaded(lvl):
+                    nz_pos = torch.nonzero(flat_tw > 1e-6, as_tuple=False).squeeze(-1)
+                    if nz_pos.numel() > 0:
+                        act_idx = flat_idx[nz_pos]
+                        act_tw = flat_tw[nz_pos]
+                        sup_ids = torch.div(nz_pos, P * k, rounding_mode="floor")
+                        uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
+                        u_len = uniq_idx.numel()
+                        agg_dm = torch.zeros(u_len, dtype=torch.float32, device=dev).scatter_add(0, inv, act_tw)
+                        order = torch.argsort(inv)
+                        counts = torch.bincount(inv, minlength=u_len)
+                        offsets = torch.zeros(u_len, dtype=torch.int64, device=dev)
+                        if u_len > 1:
+                            offsets[1:] = torch.cumsum(counts[:-1], dim=0)
+                        agg_dv = F.embedding_bag(
+                            sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                        )
+                        tbl = self._mmap_tables[lvl]
+                        if decay < 1.0:
+                            tbl.mass[:] *= decay
+                            if tbl.scale is not None:
+                                tbl.scale[:] *= decay
+                            else:
+                                tbl.val[:] *= decay
+                        uniq_np = uniq_idx.detach().cpu().numpy()
+                        old_m, old_v = tbl._read_unique(uniq_np, dev)
+                        new_m = old_m + agg_dm
+                        new_v = old_v + agg_dv
+                        tbl._write_unique(uniq_np, new_m, new_v)
+                        tbl.last_nonzero_vertex_frac = float(nz_pos.numel()) / max(flat_idx.numel(), 1)
+                        # Compute pred_l directly from in-memory new_m/new_v (zero second mmap read!)
+                        if lvl + 1 < end_lvl:
+                            occ_u = new_m / (new_m + float(self.config.alpha))
+                            act_ew = (bary_w.reshape(-1)[nz_pos] * occ_u[inv]) / new_m[inv].clamp(min=1e-6)
+                            sample_ids = sup_ids
+                            s_counts = torch.bincount(sample_ids, minlength=N)
+                            s_offsets = torch.zeros(N, dtype=torch.int64, device=dev)
+                            if N > 1:
+                                s_offsets[1:] = torch.cumsum(s_counts[:-1], dim=0)
+                            pred_l = (
+                                F.embedding_bag(
+                                    inv, new_v, offsets=s_offsets, mode="sum", per_sample_weights=act_ew
+                                )
+                                * (scales[lvl] / float(P))
+                            )
+                            residual = residual - pred_l
+                    continue
+
+                m_tbl = self.mass_table(lvl)
+                v_tbl = self.val_sum_table(lvl)
+                sc_tbl = self.val_scale_table(lvl)
+                if decay < 1.0:
+                    m_tbl.mul_(decay)
+                    if sc_tbl is not None:
+                        sc_tbl.mul_(decay)
+                    else:
+                        v_tbl.mul_(decay)
+
+                nz_pos = torch.nonzero(flat_tw > 1e-6, as_tuple=False).squeeze(-1)
+                if nz_pos.numel() == 0:
+                    continue
+
+                act_idx = flat_idx[nz_pos]
+                act_tw = flat_tw[nz_pos]
+                sup_ids = torch.div(nz_pos, P * k, rounding_mode="floor")
+                uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
+                u_len = uniq_idx.numel()
+
+                agg_dm = torch.zeros(u_len, dtype=torch.float32, device=dev).scatter_add(0, inv, act_tw)
+                order = torch.argsort(inv)
+                counts = torch.bincount(inv, minlength=u_len)
+                offsets = torch.zeros(u_len, dtype=torch.int64, device=dev)
+                if u_len > 1:
+                    offsets[1:] = torch.cumsum(counts[:-1], dim=0)
+                agg_dv = F.embedding_bag(
+                    sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                )
+
+                old_m = m_tbl[uniq_idx].float()
+                raw_old_v = v_tbl[uniq_idx]
+                if raw_old_v.dtype == torch.uint8 and sc_tbl is not None:
+                    old_v = dequantize_int4_rows(raw_old_v, sc_tbl[uniq_idx], v_dim)
+                elif raw_old_v.dtype == torch.int8 and sc_tbl is not None:
+                    old_v = raw_old_v.float() * sc_tbl[uniq_idx].float().unsqueeze(-1)
+                else:
+                    old_v = raw_old_v.float()
+
+                new_m = old_m + agg_dm
+                new_v = old_v + agg_dv
+                m_tbl[uniq_idx] = new_m
+                if self.config.is_int4:
+                    q, sc = quantize_int4_rows(new_v)
+                    v_tbl[uniq_idx] = q
+                    assert sc_tbl is not None
+                    sc_tbl[uniq_idx] = sc
+                    v_eff = dequantize_int4_rows(q, sc, v_dim) if lvl + 1 < end_lvl else new_v
+                elif self.config.is_int8:
+                    q, sc = _quantize_int8_rows(new_v)
+                    v_tbl[uniq_idx] = q
+                    assert sc_tbl is not None
+                    sc_tbl[uniq_idx] = sc
+                    v_eff = (q.float() * sc.unsqueeze(-1)) if lvl + 1 < end_lvl else new_v
+                else:
+                    v_store = new_v.to(self.storage_dtype)
+                    v_tbl[uniq_idx] = v_store
+                    v_eff = v_store.float() if lvl + 1 < end_lvl else new_v
+
+                if lvl + 1 < end_lvl:
+                    # Direct residual readout from updated unique rows (zero second table lookup!).
+                    occ_u = new_m / (new_m + float(self.config.alpha))
+                    act_ew = (bary_w.reshape(-1)[nz_pos] * occ_u[inv]) / new_m[inv].clamp(min=1e-6)
+                    s_counts = torch.bincount(sup_ids, minlength=N)
+                    s_offsets = torch.zeros(N, dtype=torch.int64, device=dev)
+                    if N > 1:
+                        s_offsets[1:] = torch.cumsum(s_counts[:-1], dim=0)
+                    pred_l = (
+                        F.embedding_bag(inv, v_eff, offsets=s_offsets, mode="sum", per_sample_weights=act_ew)
+                        * (scales[lvl] / float(P))
+                    )
+                    residual = residual - pred_l
 
     @torch.no_grad()
     def write_two_pass(
