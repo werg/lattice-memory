@@ -33,6 +33,18 @@ from typing import Any, Literal
 import torch
 
 
+def _unique_1d_safe(
+    x: torch.Tensor, *, sorted: bool = True, return_inverse: bool = False
+) -> Any:
+    """`torch.unique` wrapper safe on TorchTPU (`PrivateUse1` / `tpu`) and XLA devices."""
+    if x.device.type in ("xla", "tpu"):
+        res = torch.unique(x.detach().cpu(), sorted=sorted, return_inverse=return_inverse)
+        if isinstance(res, tuple):
+            return tuple(t.to(x.device) for t in res)
+        return res.to(x.device)
+    return torch.unique(x, sorted=sorted, return_inverse=return_inverse)
+
+
 def _atomic_torch_save(payload: Any, target: Path) -> None:
     """Write a torch payload atomically via unique same-directory temp file + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -877,7 +889,7 @@ def _build_head_sparse_design(
             w_nz = w_nz[found]
             c_nz = local_idx[found] + offset
         else:
-            c_sorted, inv = torch.unique(p_nz, sorted=True, return_inverse=True)
+            c_sorted, inv = _unique_1d_safe(p_nz, sorted=True, return_inverse=True)
             c_nz = inv + offset
 
         coords_by_depth[depth] = c_sorted
@@ -991,22 +1003,25 @@ def solve_lattice_head_pcg(
         r = b - matvec_a(x)
         z_pre = r * inv_diag.unsqueeze(-1)
         p = z_pre.clone()
-        rz_old = (r * z_pre).sum()
+        # Per-column independent Krylov inner products (1, D) for exact per-column A-orthogonality.
+        rz_old = (r * z_pre).sum(dim=0, keepdim=True)
         b_norm_sq = (b * b).sum().clamp_min(1e-12)
 
         for _ in range(max_iters):
             if float((r * r).sum().item()) <= (tol * tol) * float(b_norm_sq.item()):
                 break
             ap = matvec_a(p)
-            pap = (p * ap).sum()
-            if float(pap.item()) <= 1e-20:
+            pap = (p * ap).sum(dim=0, keepdim=True)
+            if float(pap.max().item()) <= 1e-20:
                 break
-            alpha = rz_old / pap
+            safe_pap = torch.where(pap > 1e-20, pap, torch.ones_like(pap))
+            alpha = torch.where(pap > 1e-20, rz_old / safe_pap, torch.zeros_like(pap))
             x = x + alpha * p
             r = r - alpha * ap
             z_pre = r * inv_diag.unsqueeze(-1)
-            rz_new = (r * z_pre).sum()
-            beta = rz_new / rz_old.clamp_min(1e-20)
+            rz_new = (r * z_pre).sum(dim=0, keepdim=True)
+            safe_rz = torch.where(rz_old > 1e-20, rz_old, torch.ones_like(rz_old))
+            beta = torch.where(rz_old > 1e-20, rz_new / safe_rz, torch.zeros_like(rz_old))
             p = z_pre + beta * p
             rz_old = rz_new
 
@@ -1463,22 +1478,25 @@ def _absorb_pruned_level_into_parent(
     r = b.clone()
     z_pre = r * inv_diag.unsqueeze(-1)
     p = z_pre.clone()
-    rz_old = (r * z_pre).sum()
+    rz_old = (r * z_pre).sum(dim=0, keepdim=True)
     b_norm_sq = (b * b).sum().clamp_min(1e-12)
 
     for _ in range(max(1, absorb_cg_iters)):
         if float((r * r).sum().item()) <= 1e-10 * float(b_norm_sq.item()):
             break
         ap = matvec(p)
-        pap = (p * ap).sum()
-        if float(pap.item()) <= 1e-20:
+        pap = (p * ap).sum(dim=0, keepdim=True)
+        if float(pap.max().item()) <= 1e-20:
             break
-        alpha = rz_old / pap
+        safe_pap = torch.where(pap > 1e-20, pap, torch.ones_like(pap))
+        alpha = torch.where(pap > 1e-20, rz_old / safe_pap, torch.zeros_like(pap))
         delta_p = delta_p + alpha * p
         r = r - alpha * ap
         z_pre = r * inv_diag.unsqueeze(-1)
-        rz_new = (r * z_pre).sum()
-        p = z_pre + (rz_new / rz_old.clamp_min(1e-20)) * p
+        rz_new = (r * z_pre).sum(dim=0, keepdim=True)
+        safe_rz = torch.where(rz_old > 1e-20, rz_old, torch.ones_like(rz_old))
+        beta = torch.where(rz_old > 1e-20, rz_new / safe_rz, torch.zeros_like(rz_old))
+        p = z_pre + beta * p
         rz_old = rz_new
 
     # Zero out any parents without incident pruned children
@@ -1743,7 +1761,7 @@ def _quantize_symmetric_int8(
     absmax = xg.abs().amax(dim=-1)  # (N, G)
     scale = torch.where(
         absmax > 0,
-        (absmax / 127.0).clamp_min(1e-7),
+        (absmax / 127.0).clamp(1e-7, 65504.0),
         torch.zeros_like(absmax),
     ).to(torch.float16)
     inv_scale = torch.where(
@@ -1800,7 +1818,7 @@ def _quantize_packed_int4(
     absmax = xg.abs().amax(dim=-1)
     scale = torch.where(
         absmax > 0,
-        (absmax / 7.0).clamp_min(1e-7),
+        (absmax / 7.0).clamp(1e-7, 65504.0),
         torch.zeros_like(absmax),
     ).to(torch.float16)
     inv_scale = torch.where(
@@ -2406,11 +2424,11 @@ def _align_two_levels(
     if ca.numel() == 0 and cb.numel() == 0:
         union = torch.empty(0, dtype=torch.int64, device=device)
     elif ca.numel() == 0:
-        union = torch.unique(cb, sorted=True)
+        union = _unique_1d_safe(cb, sorted=True)
     elif cb.numel() == 0:
-        union = torch.unique(ca, sorted=True)
+        union = _unique_1d_safe(ca, sorted=True)
     else:
-        union = torch.unique(torch.cat([ca, cb], dim=0), sorted=True)
+        union = _unique_1d_safe(torch.cat([ca, cb], dim=0), sorted=True)
 
     u = int(union.shape[0])
     val_a = torch.zeros((u, value_dim), dtype=torch.float32, device=device)
@@ -2624,9 +2642,9 @@ def _apply_signed_sparse_delta(
             )
             d_coords = dlvl.packed_coords.to(device)
             union = (
-                torch.unique(torch.cat([b_coords, d_coords], dim=0), sorted=True)
+                _unique_1d_safe(torch.cat([b_coords, d_coords], dim=0), sorted=True)
                 if b_coords.numel() > 0
-                else torch.unique(d_coords, sorted=True)
+                else _unique_1d_safe(d_coords, sorted=True)
             )
             u = int(union.shape[0])
 

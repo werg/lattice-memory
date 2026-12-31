@@ -487,9 +487,18 @@ def kuhn_barycentric_triangulate(
         return vertices, weights
 
     m = k - 1
+    orig_dtype = p.dtype
+    work_dtype = (
+        torch.float32 if orig_dtype in (torch.bfloat16, torch.float16) else orig_dtype
+    )
+    if p.dtype != work_dtype:
+        p_w = p.to(work_dtype)
+        p_w = p_w / p_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    else:
+        p_w = p
     # Affine isomorphism to cumulative prefix coordinates z_j = sum_{i<=j} (d * p_i)
     # on the order simplex 0 <= z_0 <= z_1 <= ... <= z_{k-2} <= d.
-    u = p * float(depth)
+    u = p_w * float(depth)
     z = u[..., :-1].cumsum(dim=-1).clamp(0.0, float(depth))
 
     # Clamp integer floor to [0, d - 1] so boundary z_j == d maps to (g_j = d - 1, f_j = 1.0),
@@ -543,6 +552,8 @@ def kuhn_barycentric_triangulate(
     zeros_w = torch.zeros((*batch_shape, 1), dtype=f_sorted.dtype, device=device)
     f_pad = torch.cat([ones_w, f_sorted, zeros_w], dim=-1)  # (..., k + 1)
     weights = f_pad[..., :-1] - f_pad[..., 1:]  # (..., k)
+    if weights.dtype != orig_dtype:
+        weights = weights.to(orig_dtype)
     return vertices, weights
 
 
@@ -574,8 +585,17 @@ def kuhn_barycentric_triangulate_batched(
         return vertices, weights
 
     m = k - 1
-    df = depths_f.to(dtype=p.dtype)
-    u = p * df
+    orig_dtype = p.dtype
+    work_dtype = (
+        torch.float32 if orig_dtype in (torch.bfloat16, torch.float16) else orig_dtype
+    )
+    if p.dtype != work_dtype:
+        p_w = p.to(work_dtype)
+        p_w = p_w / p_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    else:
+        p_w = p
+    df = depths_f.to(dtype=work_dtype)
+    u = p_w * df
     z = torch.minimum(u[..., :-1].cumsum(dim=-1).clamp(min=0.0), df)
     g = torch.minimum(torch.floor(z.detach()).clamp(min=0.0), df - 1.0).to(torch.long)
     f = (z - g.to(z.dtype)).clamp(0.0, 1.0)
@@ -621,6 +641,8 @@ def kuhn_barycentric_triangulate_batched(
     zeros_w = torch.zeros((*batch_shape, 1), dtype=f_sorted.dtype, device=device)
     f_pad = torch.cat([ones_w, f_sorted, zeros_w], dim=-1)
     weights = f_pad[..., :-1] - f_pad[..., 1:]
+    if weights.dtype != orig_dtype:
+        weights = weights.to(orig_dtype)
     return vertices, weights
 
 
@@ -892,19 +914,22 @@ class DistributionalLatticeRouter(nn.Module):
     def _forward_from_norm(
         self, k_norm: torch.Tensor, batch_shape: tuple[int, ...]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        mu = self.mu_proj(k_norm).view(*batch_shape, self.num_heads, self.simplex_dim)
-        log_sigma = (
-            self.log_sigma_proj(k_norm)
-            .view(*batch_shape, self.num_heads, self.simplex_dim)
-            .clamp(self.min_log_sigma, self.max_log_sigma)
-        )
-        return mu, log_sigma
+        with _disable_autocast(k_norm.device):
+            mu = self.mu_proj(k_norm).view(*batch_shape, self.num_heads, self.simplex_dim)
+            log_sigma = (
+                self.log_sigma_proj(k_norm)
+                .view(*batch_shape, self.num_heads, self.simplex_dim)
+                .clamp(self.min_log_sigma, self.max_log_sigma)
+            )
+            work_dtype = torch.float64 if mu.dtype == torch.float64 else torch.float32
+            return mu.to(work_dtype), log_sigma.to(work_dtype)
 
     def forward(self, keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Stage 1 forward: return `(mu, log_sigma)` each of shape `(..., H, k)`."""
         batch_shape = keys.shape[:-1]
-        k_norm = F.normalize(keys.to(self.mu_proj.weight.dtype), dim=-1, eps=1e-8)
-        return self._forward_from_norm(k_norm, batch_shape)
+        with _disable_autocast(keys.device):
+            k_norm = F.normalize(keys.to(self.mu_proj.weight.dtype), dim=-1, eps=1e-8)
+            return self._forward_from_norm(k_norm, batch_shape)
 
     def _sample_stage1_internal(
         self,
@@ -914,54 +939,55 @@ class DistributionalLatticeRouter(nn.Module):
         stochastic: bool | None = None,
         _k_norm: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Stage 1 returning `(p_coarse, path_weights, log_sigma)`."""
+        """Stage 1 returning `(p_coarse, path_weights, log_sigma)` in strict FP32/FP64."""
         p_count = self.num_paths_per_head if num_paths is None else int(num_paths)
         if p_count < 1:
             raise ValueError(f"num_paths must be >= 1, got {p_count}")
         use_stochastic = self.training if stochastic is None else bool(stochastic)
 
         batch_shape = keys.shape[:-1]
-        k_norm = (
-            _k_norm.to(self.mu_proj.weight.dtype)
-            if _k_norm is not None
-            else F.normalize(keys.to(self.mu_proj.weight.dtype), dim=-1, eps=1e-8)
-        )
-        mu, log_sigma = self._forward_from_norm(k_norm, batch_shape)
-        sigma = torch.exp(log_sigma)  # (..., H, k)
+        with _disable_autocast(keys.device):
+            k_norm = (
+                _k_norm.to(self.mu_proj.weight.dtype)
+                if _k_norm is not None
+                else F.normalize(keys.to(self.mu_proj.weight.dtype), dim=-1, eps=1e-8)
+            )
+            mu, log_sigma = self._forward_from_norm(k_norm, batch_shape)
+            sigma = torch.exp(log_sigma)  # (..., H, k)
 
-        if p_count == 1:
-            mean_path = F.softmax(mu, dim=-1)  # (..., H, k)
-            paths = mean_path.unsqueeze(-2)
-            weights = torch.ones((*batch_shape, self.num_heads, 1), dtype=mu.dtype, device=mu.device)
+            if p_count == 1:
+                mean_path = F.softmax(mu, dim=-1)  # (..., H, k)
+                paths = mean_path.unsqueeze(-2)
+                weights = torch.ones((*batch_shape, self.num_heads, 1), dtype=mu.dtype, device=mu.device)
+                return paths, weights, log_sigma
+
+            if use_stochastic:
+                mean_path = F.softmax(mu, dim=-1)  # (..., H, k)
+                eps = torch.randn(
+                    (*batch_shape, self.num_heads, p_count - 1, self.simplex_dim),
+                    device=mu.device,
+                    dtype=mu.dtype,
+                )
+                noisy_logits = mu.unsqueeze(-2) + sigma.unsqueeze(-2) * eps
+                noisy_paths = F.softmax(noisy_logits, dim=-1)
+                paths = torch.cat([mean_path.unsqueeze(-2), noisy_paths], dim=-2)
+            else:
+                # Vectorized deterministic quasi-MC sigma points in a single broadcast op.
+                signed_dirs = self._get_signed_sigma_dirs(p_count, 0, mu.device, mu.dtype)
+                view_d = (1,) * len(batch_shape) + (self.num_heads, p_count, self.simplex_dim)
+                logits_all = mu.unsqueeze(-2) + sigma.unsqueeze(-2) * signed_dirs.view(view_d)
+                paths = F.softmax(logits_all, dim=-1)  # (..., H, P, k)
+
+            if p_count <= self.path_weight_logits.shape[-1]:
+                w_logits = self.path_weight_logits[:, :p_count]
+                w_base = F.softmax(w_logits, dim=-1).to(device=mu.device, dtype=mu.dtype)
+            else:
+                w_base = torch.full(
+                    (self.num_heads, p_count), 1.0 / p_count, device=mu.device, dtype=mu.dtype
+                )
+            view_shape = (1,) * len(batch_shape) + (self.num_heads, p_count)
+            weights = w_base.view(view_shape).expand(*batch_shape, self.num_heads, p_count)
             return paths, weights, log_sigma
-
-        if use_stochastic:
-            mean_path = F.softmax(mu, dim=-1)  # (..., H, k)
-            eps = torch.randn(
-                (*batch_shape, self.num_heads, p_count - 1, self.simplex_dim),
-                device=mu.device,
-                dtype=mu.dtype,
-            )
-            noisy_logits = mu.unsqueeze(-2) + sigma.unsqueeze(-2) * eps
-            noisy_paths = F.softmax(noisy_logits, dim=-1)
-            paths = torch.cat([mean_path.unsqueeze(-2), noisy_paths], dim=-2)
-        else:
-            # Vectorized deterministic quasi-MC sigma points in a single broadcast op.
-            signed_dirs = self._get_signed_sigma_dirs(p_count, 0, mu.device, mu.dtype)
-            view_d = (1,) * len(batch_shape) + (self.num_heads, p_count, self.simplex_dim)
-            logits_all = mu.unsqueeze(-2) + sigma.unsqueeze(-2) * signed_dirs.view(view_d)
-            paths = F.softmax(logits_all, dim=-1)  # (..., H, P, k)
-
-        if p_count <= self.path_weight_logits.shape[-1]:
-            w_logits = self.path_weight_logits[:, :p_count]
-            w_base = F.softmax(w_logits, dim=-1).to(device=mu.device, dtype=mu.dtype)
-        else:
-            w_base = torch.full(
-                (self.num_heads, p_count), 1.0 / p_count, device=mu.device, dtype=mu.dtype
-            )
-        view_shape = (1,) * len(batch_shape) + (self.num_heads, p_count)
-        weights = w_base.view(view_shape).expand(*batch_shape, self.num_heads, p_count)
-        return paths, weights, log_sigma
 
     def sample_stage1(
         self,
@@ -1005,40 +1031,50 @@ class DistributionalLatticeRouter(nn.Module):
         use_stochastic = self.training if stochastic is None else bool(stochastic)
         batch_shape = keys.shape[:-1]
         p_count = parent_anchor.shape[-2]
-        k_norm = (
-            _k_norm.to(key_proj.weight.dtype)
-            if _k_norm is not None
-            else F.normalize(keys.to(key_proj.weight.dtype), dim=-1, eps=1e-8)
-        )
+        with _disable_autocast(keys.device):
+            k_norm = (
+                _k_norm.to(key_proj.weight.dtype)
+                if _k_norm is not None
+                else F.normalize(keys.to(key_proj.weight.dtype), dim=-1, eps=1e-8)
+            )
 
-        h_k = key_proj(k_norm).view(*batch_shape, self.num_heads, 1, self._stage_h_dim)
-        h_p = path_proj(path_cond.to(key_proj.weight.dtype))  # (..., H, P, stage_h_dim)
-        hid = F.silu(h_k + h_p)
+            h_k = key_proj(k_norm).view(*batch_shape, self.num_heads, 1, self._stage_h_dim)
+            h_p = path_proj(path_cond.to(key_proj.weight.dtype))  # (..., H, P, stage_h_dim)
+            hid = F.silu(h_k + h_p)
 
-        delta_mu = float(refine_scale) * torch.tanh(delta_mu_proj(hid))  # (..., H, P, k)
-        log_sigma = log_sigma_proj(hid).clamp(self.min_log_sigma, self.max_log_sigma - 1.0)
-        sigma = torch.exp(log_sigma) * float(refine_scale)
+            work_dtype = (
+                torch.float64 if parent_anchor.dtype == torch.float64 else torch.float32
+            )
+            delta_mu = float(refine_scale) * torch.tanh(delta_mu_proj(hid).to(work_dtype))
+            log_sigma = (
+                log_sigma_proj(hid)
+                .to(work_dtype)
+                .clamp(self.min_log_sigma, self.max_log_sigma - 1.0)
+            )
+            sigma = torch.exp(log_sigma) * float(refine_scale)
 
-        base_logits = torch.log(parent_anchor.to(delta_mu.dtype).clamp_min(1e-7))
-        mu_ref = base_logits + delta_mu  # (..., H, P, k)
+            base_logits = torch.log(parent_anchor.to(work_dtype).clamp_min(1e-7))
+            mu_ref = base_logits + delta_mu  # (..., H, P, k)
 
-        if p_count == 1:
-            return F.softmax(mu_ref, dim=-1)
+            if p_count == 1:
+                return F.softmax(mu_ref, dim=-1)
 
-        if use_stochastic:
-            eps = torch.randn_like(mu_ref)
-            # Keep path 0 noise-free for training stability; perturb paths 1..P-1.
-            noise_mask = self._get_noise_mask(p_count, mu_ref.device, mu_ref.dtype)
-            view_m = (1,) * (mu_ref.ndim - 2) + (p_count, 1)
-            logits_out = mu_ref + sigma * eps * noise_mask.view(view_m)
-            return F.softmax(logits_out, dim=-1)
+            if use_stochastic:
+                eps = torch.randn_like(mu_ref)
+                # Keep path 0 noise-free for training stability; perturb paths 1..P-1.
+                noise_mask = self._get_noise_mask(p_count, mu_ref.device, mu_ref.dtype)
+                view_m = (1,) * (mu_ref.ndim - 2) + (p_count, 1)
+                logits_out = mu_ref + sigma * eps * noise_mask.view(view_m)
+                return F.softmax(logits_out, dim=-1)
 
-        # Vectorized deterministic quasi-MC refinement: path 0 has zero shift; paths 1..P-1
-        # apply bounded orthogonal sigma shifts shifted by `dir_offset`.
-        signed_dirs = self._get_signed_sigma_dirs(p_count, dir_offset, mu_ref.device, mu_ref.dtype)
-        view_d = (1,) * len(batch_shape) + (self.num_heads, p_count, self.simplex_dim)
-        logits_all = mu_ref + sigma * signed_dirs.view(view_d)
-        return F.softmax(logits_all, dim=-1)
+            # Vectorized deterministic quasi-MC refinement: path 0 has zero shift; paths 1..P-1
+            # apply bounded orthogonal sigma shifts shifted by `dir_offset`.
+            signed_dirs = self._get_signed_sigma_dirs(
+                p_count, dir_offset, mu_ref.device, mu_ref.dtype
+            )
+            view_d = (1,) * len(batch_shape) + (self.num_heads, p_count, self.simplex_dim)
+            logits_all = mu_ref + sigma * signed_dirs.view(view_d)
+            return F.softmax(logits_all, dim=-1)
 
     def sample_stage2(
         self,
@@ -1131,6 +1167,11 @@ class DistributionalLatticeRouter(nn.Module):
         """Initialize per-head simplex anchors via spherical k-means++ on an existing key bank."""
         flat = keys.reshape(-1, self.key_dim).detach().to(torch.float32)
         if flat.shape[0] == 0:
+            return
+        nz = flat.norm(dim=-1) > 1e-6
+        if bool(nz.any().item()):
+            flat = flat[nz]
+        else:
             return
         flat = F.normalize(flat, dim=-1, eps=1e-8)
         n_keys = flat.shape[0]
@@ -1509,7 +1550,7 @@ def _select_dense_regime(
 
 
 def _safe_cholesky(mat: torch.Tensor) -> torch.Tensor:
-    """Compute lower-triangular Cholesky factor `L` with zero host-sync on TPU/XLA."""
+    """Compute lower-triangular Cholesky factor `L` with scale-aware jitter fallback."""
     if _is_tpu_or_xla(mat.device) or torch.compiler.is_compiling():
         return torch.linalg.cholesky(mat)
     try:
@@ -1517,9 +1558,16 @@ def _safe_cholesky(mat: torch.Tensor) -> torch.Tensor:
     except RuntimeError:
         n = int(mat.shape[-1])
         eye = torch.eye(n, device=mat.device, dtype=mat.dtype)
+        diag_scale = (
+            mat.diagonal(dim1=-2, dim2=-1)
+            .abs()
+            .amax(dim=-1, keepdim=True)
+            .unsqueeze(-1)
+            .clamp_min(1.0)
+        )
         for eps in (1e-6, 1e-4, 1e-2):
             try:
-                return torch.linalg.cholesky(mat + eps * eye)
+                return torch.linalg.cholesky(mat + (eps * diag_scale) * eye)
             except RuntimeError:
                 continue
         raise
@@ -1821,7 +1869,9 @@ def build_dense_block_system(
     if mode == "cholesky_primal":
         with _disable_autocast(weights.device):
             a_reg = a_blk_f.clone()
-            a_reg.diagonal(dim1=-2, dim2=-1).add_(alphas.to(work_dtype).view(n_blk, blk_nodes))
+            a_reg.diagonal(dim1=-2, dim2=-1).add_(
+                alphas.to(work_dtype).clamp_min(1e-12).view(n_blk, blk_nodes)
+            )
             l_primal = _safe_cholesky(a_reg)
             del a_reg
         return DenseBlockSystem(
@@ -2052,11 +2102,14 @@ def solve_pcg_rhs(
         a_blk_in, diag_wt_om_w, _spmm_dt = prebuilt_dense_a
         n_blk_d = int(a_blk_in.shape[0])
         blk_nodes_d = int(a_blk_in.shape[1])
-        a_blk_f = a_blk_in.to(work_dtype)
+        with _disable_autocast(b.device):
+            a_blk_f = 0.5 * (a_blk_in.to(work_dtype) + a_blk_in.to(work_dtype).transpose(-1, -2))
         if _cholesky_enabled(use_cholesky, device=b.device) and blk_nodes_d <= 1024:
             with _disable_autocast(b.device):
-                a_reg = 0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))
-                a_reg.diagonal(dim1=-2, dim2=-1).add_(a.view(n_blk_d, blk_nodes_d))
+                a_reg = a_blk_f.clone()
+                a_reg.diagonal(dim1=-2, dim2=-1).add_(
+                    a.clamp_min(1e-12).view(n_blk_d, blk_nodes_d)
+                )
                 l_chol = _safe_cholesky(a_reg)
                 sol_c = torch.cholesky_solve(b.view(n_blk_d, blk_nodes_d, m_dim), l_chol).reshape(
                     num_nodes, m_dim
@@ -2295,7 +2348,12 @@ def solve_pcg_fp32(
             )
         else:
             v_blk = v.view(num_blocks, n_sup_blk, m_dim)
-        rhs = torch.bmm(wt_om_dt, v_blk.to(wt_om_dt.dtype)).to(work_dtype).reshape(num_nodes, m_dim)
+        with _disable_autocast(v.device):
+            rhs = (
+                torch.bmm(wt_om_dt, v_blk.to(wt_om_dt.dtype))
+                .to(work_dtype)
+                .reshape(num_nodes, m_dim)
+            )
         prebuilt_dense_a = (a_blk_f32, diag_wt_om_w, spmm_dt)
     elif _can_use_tpu_dense_block(
         indices,
@@ -2839,6 +2897,7 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
                             tol=tol,
                             num_blocks=num_blocks,
                             prebuilt_dense_a=(saved_a_blk, saved_diag, saved_a_blk.dtype),
+                            use_cholesky=(getattr(ctx, "dense_mode", "") != "pcg"),
                         )
                     local_idx: torch.Tensor | None = (
                         (
@@ -3966,7 +4025,8 @@ class DifferentiableLatticeMemory(nn.Module):
         else:
             idx = self._get_depth_idx_tensor(depths, self.sig_cos_tau.device)
             vals = self.sig_cos_tau.index_select(0, idx)
-        return vals.to(device=device, dtype=torch.float32).clamp(-0.5, 0.95)
+        min_tau = min(0.15, max(0.01, float(self._init_sig_cos_threshold)))
+        return vals.to(device=device, dtype=torch.float32).clamp(min_tau, 0.95)
 
     @property
     def num_records(self) -> int:
@@ -4470,8 +4530,12 @@ class DifferentiableLatticeMemory(nn.Module):
                         st.deep_signatures[mask_d] = st.deep_signatures[mask_d] * gamma_d
                         st.deep_conflict[mask_d] = st.deep_conflict[mask_d] * gamma_d
 
-        # Reclaim any deep hash-table slot whose decayed mass dropped below min_mass_threshold.
+        # Reclaim any deep hash-table slot whose decayed mass dropped below min_mass_threshold,
+        # and decay overflow weights consistently with the finest active depth.
+        finest_gamma = gammas.get(self.config.dyadic_depths[-1], 1.0)
         for st in states:
+            if finest_gamma != 1.0 and st.overflow_count > 0:
+                st.overflow_omegas[: st.overflow_count].mul_(finest_gamma)
             dead_deep = (st.deep_packed_coords != -1) & (st.deep_mass < min_m)
             if dead_deep.any():
                 reclaimed += int(dead_deep.sum().item())
@@ -4504,17 +4568,19 @@ class DifferentiableLatticeMemory(nn.Module):
 
     def compute_signature(self, keys: torch.Tensor) -> torch.Tensor:
         """Project keys `(..., key_dim)` to compact unit-L2 signatures `(..., signature_dim)`."""
-        k_norm = F.normalize(keys.to(torch.float32), dim=-1, eps=1e-8)
-        proj = self.sig_proj.to(device=k_norm.device, dtype=torch.float32)
-        sig = F.linear(k_norm, proj)
-        return F.normalize(sig, dim=-1, eps=1e-8)
+        with _disable_autocast(keys.device):
+            k_norm = F.normalize(keys.to(torch.float32), dim=-1, eps=1e-8)
+            proj = self.sig_proj.to(device=k_norm.device, dtype=torch.float32)
+            sig = F.linear(k_norm, proj)
+            return F.normalize(sig, dim=-1, eps=1e-8)
 
     def _lift_signature_to_prototype(self, sigs: torch.Tensor) -> torch.Tensor:
         """Lift normalized signatures `(..., d_sig)` back to unit-L2 prototype keys `(..., key_dim)`."""
-        proj = self.sig_proj.to(device=sigs.device, dtype=torch.float32)
-        proto = sigs.to(torch.float32) @ proj  # (..., key_dim)
-        norm = proto.norm(dim=-1, keepdim=True)
-        return torch.where(norm > 1e-8, proto / norm.clamp_min(1e-8), torch.zeros_like(proto))
+        with _disable_autocast(sigs.device):
+            proj = self.sig_proj.to(device=sigs.device, dtype=torch.float32)
+            proto = sigs.to(torch.float32) @ proj  # (..., key_dim)
+            norm = (proto.pow(2).sum(dim=-1, keepdim=True) + 1e-16).sqrt()
+            return torch.where(norm > 1e-7, proto / norm, torch.zeros_like(proto))
 
     def _project_down(self, values: torch.Tensor) -> torch.Tensor:
         if isinstance(self.val_down, nn.Linear):
@@ -5106,15 +5172,18 @@ class DifferentiableLatticeMemory(nn.Module):
             torch.zeros_like(conf_per_d),
         )
 
-        # Exact multi-scale reconstruction across evaluated depths & heads (gated for 0 -> 0).
+        # Exact multi-scale reconstruction across evaluated depths & heads (smoothly gated for
+        # 0 -> 0 blank/near-blank/OOD abstention while keeping exact 1.0 full amplitude when confident).
         head_sum = val_per_d.sum(dim=0)  # (N, H, m)
         head_match_mask = (query_gate_h > 0.0).to(torch.float32)  # (N, H)
-        active_head_cnt = head_match_mask.sum(dim=-1, keepdim=True)  # (N, 1)
-        reconstructed_int = (head_sum * head_match_mask.unsqueeze(-1)).sum(
-            dim=1
-        ) / active_head_cnt.clamp_min(1.0)
-        overall_gate = (query_gate_h.amax(dim=-1, keepdim=True) > 0.0).to(torch.float32)
-        reconstructed_int = reconstructed_int * overall_gate
+        head_conf_h = conf_gate_dh.amax(dim=0)  # (N, H)
+        head_gate_h = (head_conf_h / 0.05).clamp(0.0, 1.0) * head_match_mask
+        head_gate_sum = head_gate_h.sum(dim=-1, keepdim=True)  # (N, 1)
+        overall_gate = head_gate_h.amax(dim=-1, keepdim=True)  # (N, 1)
+        reconstructed_int = (
+            (head_sum * head_gate_h.unsqueeze(-1)).sum(dim=1)
+            / head_gate_sum.clamp_min(1e-6)
+        ) * overall_gate
         reconstructed = self._project_up(reconstructed_int).to(torch.float32)
 
         # --- Cumulative Matryoshka Multi-Scale Tier Assembly & Head-Group Slots ---
@@ -5168,8 +5237,11 @@ class DifferentiableLatticeMemory(nn.Module):
         slot_confs = torch.einsum("gh,tnh->ntg", g_mat, conf_per_tier).reshape(n_q, k_slots)
 
         valid_mask = slot_scores > 0.0
+        slot_val_gate = (slot_scores / 0.05).clamp(0.0, 1.0).unsqueeze(-1)
         slot_vals_int = torch.where(
-            valid_mask.unsqueeze(-1), slot_vals_int, torch.zeros_like(slot_vals_int)
+            valid_mask.unsqueeze(-1),
+            slot_vals_int * slot_val_gate,
+            torch.zeros_like(slot_vals_int),
         )
         slot_vals = self._project_up(slot_vals_int).to(torch.float32)
         slot_vals = torch.where(valid_mask.unsqueeze(-1), slot_vals, torch.zeros_like(slot_vals))
@@ -5711,51 +5783,52 @@ class DifferentiableLatticeMemory(nn.Module):
                         )
             elif dense_sys is not None:
                 # Pure-MXU dense block reduction & zero-copy `w_head^T @ (om * X)` (zero `index_add_`).
-                w_dt = dense_sys.w_blk.dtype
-                om_blk = om_flat.view(bh, n_sup, 1).to(w_dt)
-                node_mass = (
-                    _dense_wt_matmul(
-                        dense_sys.w_blk, om_blk, b_solve, n_h, dense_sys.w_shared_across_b
+                with _disable_autocast(dev):
+                    w_dt = dense_sys.w_blk.dtype
+                    om_blk = om_flat.view(bh, n_sup, 1).to(w_dt)
+                    node_mass = (
+                        _dense_wt_matmul(
+                            dense_sys.w_blk, om_blk, b_solve, n_h, dense_sys.w_shared_across_b
+                        )
+                        .to(torch.float32)
+                        .reshape(total_nodes, 1)
                     )
-                    .to(torch.float32)
-                    .reshape(total_nodes, 1)
-                )
-                sig_blk = (
-                    sup_sigs_b.unsqueeze(1)
-                    .expand(b_solve, n_h, n_sup, d_sig)
-                    .reshape(bh, n_sup, d_sig)
-                    .to(w_dt)
-                )
-                node_sig = (
-                    _dense_wt_matmul(
-                        dense_sys.w_blk,
-                        om_blk * sig_blk,
-                        b_solve,
-                        n_h,
-                        dense_sys.w_shared_across_b,
+                    sig_blk = (
+                        sup_sigs_b.unsqueeze(1)
+                        .expand(b_solve, n_h, n_sup, d_sig)
+                        .reshape(bh, n_sup, d_sig)
+                        .to(w_dt)
                     )
-                    .to(torch.float32)
-                    .reshape(total_nodes, d_sig)
-                )
-                node_group_mass = None
-                if support_group_masks is not None:
-                    gm = support_group_masks.to(device=dev, dtype=w_dt)
-                    gm_blk = (
-                        gm.reshape(b_solve, 1, n_sup, 1)
-                        .expand(b_solve, n_h, n_sup, 1)
-                        .reshape(bh, n_sup, 1)
-                    )
-                    node_group_mass = (
+                    node_sig = (
                         _dense_wt_matmul(
                             dense_sys.w_blk,
-                            om_blk * gm_blk,
+                            om_blk * sig_blk,
                             b_solve,
                             n_h,
                             dense_sys.w_shared_across_b,
                         )
                         .to(torch.float32)
-                        .reshape(total_nodes, 1)
+                        .reshape(total_nodes, d_sig)
                     )
+                    node_group_mass = None
+                    if support_group_masks is not None:
+                        gm = support_group_masks.to(device=dev, dtype=w_dt)
+                        gm_blk = (
+                            gm.reshape(b_solve, 1, n_sup, 1)
+                            .expand(b_solve, n_h, n_sup, 1)
+                            .reshape(bh, n_sup, 1)
+                        )
+                        node_group_mass = (
+                            _dense_wt_matmul(
+                                dense_sys.w_blk,
+                                om_blk * gm_blk,
+                                b_solve,
+                                n_h,
+                                dense_sys.w_shared_across_b,
+                            )
+                            .to(torch.float32)
+                            .reshape(total_nodes, 1)
+                        )
                 del dense_sys
             else:
                 sup_sigs_flat = (
@@ -6005,129 +6078,131 @@ class DifferentiableLatticeMemory(nn.Module):
         m = self.config.effective_value_dim
         d_sig = self.config.signature_dim
 
-        qry_sigs = self.compute_signature(qry_k)  # (B, N_qry, d_sig)
-        mass_tau = self.mass_tau_for_depths(active_depths, dev).view(n_d, 1, 1, 1)
-        mass_gate = mass_per_d / (mass_per_d + mass_tau)
-        sig_support = mass_per_d / (mass_per_d + self.config.min_mass_threshold * 10.0)
-        sig_norm = sig_per_d.norm(dim=-1, keepdim=True)
-        sig_unit = (sig_per_d / sig_norm.clamp_min(1e-8)) * sig_support.unsqueeze(-1)
-        cos_per_d = (sig_unit * qry_sigs.view(1, bsz, n_qry, 1, d_sig)).sum(dim=-1)
+        with _disable_autocast(dev):
+            qry_sigs = self.compute_signature(qry_k)  # (B, N_qry, d_sig)
+            mass_tau = self.mass_tau_for_depths(active_depths, dev).view(n_d, 1, 1, 1)
+            mass_gate = mass_per_d / (mass_per_d + mass_tau)
+            sig_support = mass_per_d / (mass_per_d + self.config.min_mass_threshold * 10.0)
+            sig_norm = (sig_per_d.pow(2).sum(dim=-1, keepdim=True) + 1e-16).sqrt()
+            sig_unit = (sig_per_d / sig_norm) * sig_support.unsqueeze(-1)
+            cos_per_d = (sig_unit * qry_sigs.view(1, bsz, n_qry, 1, d_sig)).sum(dim=-1)
 
-        sig_tau_d = self.sig_tau_for_depths(active_depths, dev).view(n_d, 1, 1, 1)
-        sig_tau_scalar = sig_tau_d.mean()
-        denom_d = (1.0 - sig_tau_d).clamp_min(1e-6)
-        denom_s = (1.0 - sig_tau_scalar).clamp_min(1e-6)
-        has_deep_active = any(d > shallow_dropout_max_depth for d in active_depths)
-        apply_shallow_drop = bool(drop_shallow_depths) and has_deep_active
-        if apply_shallow_drop:
-            keep_depth_mask: torch.Tensor | None = fmeta["keep_depth_mask"]
-            assert keep_depth_mask is not None
-            cos_for_consensus = cos_per_d.masked_fill(~keep_depth_mask, -1e4)
-            best_cos_h = cos_for_consensus.amax(dim=0)
-        else:
-            keep_depth_mask = None
-            best_cos_h = cos_per_d.amax(dim=0)
-        consensus_cos = best_cos_h.mean(dim=-1, keepdim=True)
-        consensus_gate = (F.relu(consensus_cos - sig_tau_scalar) / 0.15).clamp(0.0, 1.0)
-        raw_q_gate = (F.relu(best_cos_h - sig_tau_scalar) / denom_s).clamp(0.0, 1.0)
-        query_gate_h = ((1.25 * raw_q_gate) / (raw_q_gate + 0.25)) * consensus_gate
-        raw_l_gate = (F.relu(cos_per_d - sig_tau_d) / denom_d).clamp(0.0, 1.0)
-        local_sig_gate = ((1.25 * raw_l_gate) / (raw_l_gate + 0.25)) * consensus_gate.unsqueeze(0)
-        eff_sig_gate = torch.where(
-            fmeta["is_shallow"],
-            torch.maximum(local_sig_gate, query_gate_h.unsqueeze(0)),
-            local_sig_gate,
-        )
-        conf_gate_dh = mass_gate * eff_sig_gate
-        if keep_depth_mask is not None:
-            keep_f: torch.Tensor = fmeta["keep_f"]
-            val_per_d = val_per_d * keep_f.unsqueeze(-1)
-            conf_gate_dh = conf_gate_dh * keep_f
+            sig_tau_d = self.sig_tau_for_depths(active_depths, dev).view(n_d, 1, 1, 1)
+            sig_tau_scalar = sig_tau_d.mean()
+            denom_d = (1.0 - sig_tau_d).clamp_min(1e-6)
+            denom_s = (1.0 - sig_tau_scalar).clamp_min(1e-6)
+            has_deep_active = any(d > shallow_dropout_max_depth for d in active_depths)
+            apply_shallow_drop = bool(drop_shallow_depths) and has_deep_active
+            if apply_shallow_drop:
+                keep_depth_mask: torch.Tensor | None = fmeta["keep_depth_mask"]
+                assert keep_depth_mask is not None
+                cos_for_consensus = cos_per_d.masked_fill(~keep_depth_mask, -1e4)
+                best_cos_h = cos_for_consensus.amax(dim=0)
+            else:
+                keep_depth_mask = None
+                best_cos_h = cos_per_d.amax(dim=0)
+            consensus_cos = best_cos_h.mean(dim=-1, keepdim=True)
+            consensus_gate = (F.relu(consensus_cos - sig_tau_scalar) / 0.15).clamp(0.0, 1.0)
+            raw_q_gate = (F.relu(best_cos_h - sig_tau_scalar) / denom_s).clamp(0.0, 1.0)
+            query_gate_h = ((1.25 * raw_q_gate) / (raw_q_gate + 0.25)) * consensus_gate
+            raw_l_gate = (F.relu(cos_per_d - sig_tau_d) / denom_d).clamp(0.0, 1.0)
+            local_sig_gate = ((1.25 * raw_l_gate) / (raw_l_gate + 0.25)) * consensus_gate.unsqueeze(0)
+            eff_sig_gate = torch.where(
+                fmeta["is_shallow"],
+                torch.maximum(local_sig_gate, query_gate_h.unsqueeze(0)),
+                local_sig_gate,
+            )
+            conf_gate_dh = mass_gate * eff_sig_gate
+            if keep_depth_mask is not None:
+                keep_f: torch.Tensor = fmeta["keep_f"]
+                val_per_d = val_per_d * keep_f.unsqueeze(-1)
+                conf_gate_dh = conf_gate_dh * keep_f
 
-        if compute_reconstructed:
-            pred_int = val_per_d.sum(dim=0).mean(dim=-2) * consensus_gate
-            pred_out = self._project_up(pred_int).to(torch.float32)
-        else:
-            pred_out = torch.empty((bsz, n_qry, 0), device=dev, dtype=torch.float32)
+            if compute_reconstructed:
+                head_conf_gate = (conf_gate_dh.amax(dim=0) / 0.05).clamp(0.0, 1.0)
+                pred_int = (val_per_d.sum(dim=0) * head_conf_gate.unsqueeze(-1)).mean(dim=-2) * consensus_gate
+                pred_out = self._project_up(pred_int).to(torch.float32)
+            else:
+                pred_out = torch.empty((bsz, n_qry, 0), device=dev, dtype=torch.float32)
 
-        # Assemble cumulative Matryoshka multi-scale tiers with zero fancy-index gathers / H2D copies!
-        weighted_sig = sig_unit * conf_gate_dh.unsqueeze(-1)
-        tier_vals_list: list[torch.Tensor] = []
-        tier_sigs_list: list[torch.Tensor] = []
-        tier_scores_list: list[torch.Tensor] = []
-        if fmeta["all_prefix_contiguous"]:
-            val_cumsum = val_per_d.cumsum(dim=0)
-            sig_cumsum = weighted_sig.cumsum(dim=0)
-            prev_cum_conf: torch.Tensor | None = None
-            for t_idx, (cum_sl, new_sl, _pos_cum, _pos_new) in enumerate(tier_specs):
-                assert cum_sl is not None and new_sl is not None
-                end_i = cum_sl.stop
-                v_t = val_cumsum[end_i - 1]
-                sig_t = sig_cumsum[end_i - 1]
-                new_conf_t = conf_gate_dh[new_sl].amax(dim=0)
-                cum_conf_t = (
-                    new_conf_t
-                    if prev_cum_conf is None
-                    else torch.maximum(prev_cum_conf, new_conf_t)
-                )
-                prev_cum_conf = cum_conf_t
-                if n_tiers > 1:
-                    if t_idx == n_tiers - 1:
-                        bonus_t = 0.30
-                    elif t_idx > 0:
-                        bonus_t = 0.12 * (float(t_idx) / float(max(1, n_tiers - 2)))
+            # Assemble cumulative Matryoshka multi-scale tiers with zero fancy-index gathers / H2D copies!
+            weighted_sig = sig_unit * conf_gate_dh.unsqueeze(-1)
+            tier_vals_list: list[torch.Tensor] = []
+            tier_sigs_list: list[torch.Tensor] = []
+            tier_scores_list: list[torch.Tensor] = []
+            if fmeta["all_prefix_contiguous"]:
+                val_cumsum = val_per_d.cumsum(dim=0)
+                sig_cumsum = weighted_sig.cumsum(dim=0)
+                prev_cum_conf: torch.Tensor | None = None
+                for t_idx, (cum_sl, new_sl, _pos_cum, _pos_new) in enumerate(tier_specs):
+                    assert cum_sl is not None and new_sl is not None
+                    end_i = cum_sl.stop
+                    v_t = val_cumsum[end_i - 1]
+                    sig_t = sig_cumsum[end_i - 1]
+                    new_conf_t = conf_gate_dh[new_sl].amax(dim=0)
+                    cum_conf_t = (
+                        new_conf_t
+                        if prev_cum_conf is None
+                        else torch.maximum(prev_cum_conf, new_conf_t)
+                    )
+                    prev_cum_conf = cum_conf_t
+                    if n_tiers > 1:
+                        if t_idx == n_tiers - 1:
+                            bonus_t = 0.30
+                        elif t_idx > 0:
+                            bonus_t = 0.12 * (float(t_idx) / float(max(1, n_tiers - 2)))
+                        else:
+                            bonus_t = 0.0
+                        if t_idx > 0:
+                            has_new_t = new_conf_t / (new_conf_t + 0.05)
+                            score_t = (0.70 + bonus_t * has_new_t) * cum_conf_t
+                        else:
+                            score_t = 0.70 * cum_conf_t
                     else:
-                        bonus_t = 0.0
-                    if t_idx > 0:
-                        has_new_t = new_conf_t / (new_conf_t + 0.05)
-                        score_t = (0.70 + bonus_t * has_new_t) * cum_conf_t
+                        score_t = cum_conf_t
+                    tier_vals_list.append(v_t)
+                    tier_sigs_list.append(sig_t)
+                    tier_scores_list.append(score_t)
+            else:
+                for t_idx, (cum_sl, new_sl, pos_cum, pos_new) in enumerate(tier_specs):
+                    sel_c: Any = cum_sl if cum_sl is not None else pos_cum
+                    sel_n: Any = new_sl if new_sl is not None else pos_new
+                    v_t = val_per_d[sel_c].sum(dim=0)
+                    cum_conf_t = conf_gate_dh[sel_c].amax(dim=0)
+                    if n_tiers > 1:
+                        if t_idx == n_tiers - 1:
+                            bonus_t = 0.30
+                        elif t_idx > 0:
+                            bonus_t = 0.12 * (float(t_idx) / float(max(1, n_tiers - 2)))
+                        else:
+                            bonus_t = 0.0
+                        if t_idx > 0:
+                            new_conf_t = conf_gate_dh[sel_n].amax(dim=0)
+                            has_new_t = new_conf_t / (new_conf_t + 0.05)
+                            score_t = (0.70 + bonus_t * has_new_t) * cum_conf_t
+                        else:
+                            score_t = 0.70 * cum_conf_t
                     else:
-                        score_t = 0.70 * cum_conf_t
-                else:
-                    score_t = cum_conf_t
-                tier_vals_list.append(v_t)
-                tier_sigs_list.append(sig_t)
-                tier_scores_list.append(score_t)
-        else:
-            for t_idx, (cum_sl, new_sl, pos_cum, pos_new) in enumerate(tier_specs):
-                sel_c: Any = cum_sl if cum_sl is not None else pos_cum
-                sel_n: Any = new_sl if new_sl is not None else pos_new
-                v_t = val_per_d[sel_c].sum(dim=0)
-                cum_conf_t = conf_gate_dh[sel_c].amax(dim=0)
-                if n_tiers > 1:
-                    if t_idx == n_tiers - 1:
-                        bonus_t = 0.30
-                    elif t_idx > 0:
-                        bonus_t = 0.12 * (float(t_idx) / float(max(1, n_tiers - 2)))
-                    else:
-                        bonus_t = 0.0
-                    if t_idx > 0:
-                        new_conf_t = conf_gate_dh[sel_n].amax(dim=0)
-                        has_new_t = new_conf_t / (new_conf_t + 0.05)
-                        score_t = (0.70 + bonus_t * has_new_t) * cum_conf_t
-                    else:
-                        score_t = 0.70 * cum_conf_t
-                else:
-                    score_t = cum_conf_t
-                sig_t = weighted_sig[sel_c].sum(dim=0)
-                tier_vals_list.append(v_t)
-                tier_sigs_list.append(sig_t)
-                tier_scores_list.append(score_t)
+                        score_t = cum_conf_t
+                    sig_t = weighted_sig[sel_c].sum(dim=0)
+                    tier_vals_list.append(v_t)
+                    tier_sigs_list.append(sig_t)
+                    tier_scores_list.append(score_t)
 
-        val_per_tier = torch.stack(tier_vals_list, dim=0)  # (n_tiers, B, N_qry, H, m)
-        sig_per_tier = torch.stack(tier_sigs_list, dim=0)  # (n_tiers, B, N_qry, H, d_sig)
-        score_per_tier = torch.stack(tier_scores_list, dim=0)  # (n_tiers, B, N_qry, H)
+            val_per_tier = torch.stack(tier_vals_list, dim=0)  # (n_tiers, B, N_qry, H, m)
+            sig_per_tier = torch.stack(tier_sigs_list, dim=0)  # (n_tiers, B, N_qry, H, d_sig)
+            score_per_tier = torch.stack(tier_scores_list, dim=0)  # (n_tiers, B, N_qry, H)
 
-        g_mat = self._head_group_matrix.to(device=dev, dtype=torch.float32)
-        slot_vals_int = torch.einsum("gh,tbnhm->bntgm", g_mat, val_per_tier).reshape(
-            bsz, n_qry, k_slots, m
-        )
-        slot_sigs_raw = torch.einsum("gh,tbnhd->bntgd", g_mat, sig_per_tier).reshape(
-            bsz, n_qry, k_slots, d_sig
-        )
-        scores_out = torch.einsum("gh,tbnh->bntg", g_mat, score_per_tier).reshape(
-            bsz, n_qry, k_slots
-        )
+            g_mat = self._head_group_matrix.to(device=dev, dtype=torch.float32)
+            slot_vals_int = torch.einsum("gh,tbnhm->bntgm", g_mat, val_per_tier).reshape(
+                bsz, n_qry, k_slots, m
+            )
+            slot_sigs_raw = torch.einsum("gh,tbnhd->bntgd", g_mat, sig_per_tier).reshape(
+                bsz, n_qry, k_slots, d_sig
+            )
+            scores_out = torch.einsum("gh,tbnh->bntg", g_mat, score_per_tier).reshape(
+                bsz, n_qry, k_slots
+            )
         valid_mask_out = scores_out > 0.0
         depth_indices: torch.Tensor = fmeta["depth_indices"]
         # Select top-K slots BEFORE the expensive m -> D_payload up-projection (2x fewer val_up FLOPs!).
@@ -8758,7 +8833,7 @@ def _merge_two_single_opaque(
         from_lattice_memory_state,
         to_lattice_memory_state,
     )
-    from lattice_memory.merger import merge_mass_weighted
+    from lattice_memory.merger import merge_multigrid_pushdown
 
     a_mat = a.materialize() if isinstance(a, LayeredLatticeBank) else a
     b_mat = b.materialize() if isinstance(b, LayeredLatticeBank) else b
@@ -8794,10 +8869,16 @@ def _merge_two_single_opaque(
             "max_disjoint_residual": float(diag.max_disjoint_residual),
         }
     else:
-        merged_st = merge_mass_weighted(st_a, st_b, ridge_by_depth=ridge_map)
+        merged_st, mg_diag = merge_multigrid_pushdown(
+            st_a, st_b, ridge_by_depth=ridge_map, return_diagnostics=True
+        )
         diag_dict = {
-            "method": "mass_weighted",
-            "total_nodes": int(merged_st.total_nodes),
+            "method": "multigrid_pushdown",
+            "max_conservation_error": float(mg_diag.max_conservation_error),
+            "total_nodes": int(mg_diag.total_nodes),
+            "overlap_nodes": int(mg_diag.overlap_nodes),
+            "disjoint_untouched_nodes": int(mg_diag.disjoint_untouched_nodes),
+            "max_disjoint_residual": float(mg_diag.max_disjoint_residual),
         }
 
     merged_mem = to_lattice_memory_state(merged_st, a_c.config, template=a_c.main_state)

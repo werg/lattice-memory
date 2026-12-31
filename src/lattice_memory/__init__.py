@@ -92,6 +92,7 @@ from lattice_memory.merger import (
     build_episode_from_kv_chunks,
     generate_synthetic_episode,
     merge_mass_weighted,
+    merge_multigrid_pushdown,
     merge_naive_average,
 )
 from lattice_memory.schema import KBByteAccounting, RetrievedBank

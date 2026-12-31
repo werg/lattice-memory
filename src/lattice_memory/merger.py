@@ -35,7 +35,6 @@ from torch import nn
 
 from lattice_memory.compression import (
     DEFAULT_DYADIC_DEPTHS,
-    DEFAULT_VALUE_DIM,
     LatticeHeadTable,
     LatticeLevelTable,
     LatticeState,
@@ -47,6 +46,7 @@ from lattice_memory.compression import (
     evaluate_lattice,
     solve_lattice_pcg,
 )
+from lattice_memory.core import _disable_autocast, _unique_1d_safe
 
 # =============================================================================
 # 1. Exact Dyadic Parent-Child Union Graph Topology
@@ -192,9 +192,9 @@ def _build_head_dyadic_union_graph(
                 coord_dim=head_a.coord_dim,
                 geometry=head_a.geometry,
             )
-            uniq_p = torch.unique(p_packed, sorted=True)
+            uniq_p = _unique_1d_safe(p_packed, sorted=True)
             merged_coords = (
-                torch.unique(torch.cat([p_lvl.coords, uniq_p], dim=0), sorted=True)
+                _unique_1d_safe(torch.cat([p_lvl.coords, uniq_p], dim=0), sorted=True)
                 if p_lvl.num_nodes > 0
                 else uniq_p
             )
@@ -480,6 +480,232 @@ def merge_mass_weighted(
     )
 
 
+def merge_multigrid_pushdown(
+    state_a: LatticeState | LatticeHeadTable,
+    state_b: LatticeState | LatticeHeadTable,
+    *,
+    depth_damping: float | Mapping[int, float] = 0.0,
+    ridge_by_depth: float | Mapping[int, float] | None = None,
+    eps: float = 1e-8,
+    ensure_ancestors: bool = False,
+    union_graph: MultiHeadDyadicUnionGraph | None = None,
+    return_diagnostics: bool = False,
+) -> LatticeState | tuple[LatticeState, MergeDiagnostics]:
+    """Zero-training analytical multigrid interference-cancelling opaque merger.
+
+    Walks top-down from coarsest to finest depth on ``supp(M_A) U supp(M_B)``:
+    - On overlapping nodes (``c_A > 0`` and ``c_B > 0``), forms the exact ridge-corrected
+      precision anchor ``M_base`` plus mass-weighted incoming prolonged branch residuals
+      ``(c_A r_in_A + c_B r_in_B) / (c_A + c_B + eps)``, and pushes the exact conserved
+      branch discrepancies ``r_out_b = T_b - M_hat`` down to finer children via exact
+      un-distorted Kuhn barycentric weights ``ew(c -> p)``.
+    - On disjoint nodes (``only_a`` or ``only_b``), absorbs incoming prolonged residuals
+      ``M_hat = M_b + scale_in * r_in_b`` to cancel 100% of coarse-depth interference at
+      the first separating scale, while remaining bit-for-bit lossless (``r_in == 0``) on
+      disjoint subtrees with no overlapping ancestors.
+    - Strictly commutative (``G(A, B) == G(B, A)``), orthogonally & scale equivariant,
+      value-dim agnostic, and runs strictly in FP32 even under ambient bf16 autocast.
+    """
+    graph = (
+        union_graph
+        if union_graph is not None
+        else build_dyadic_union_graph(state_a, state_b, ensure_ancestors=ensure_ancestors)
+    )
+    out_heads: list[LatticeHeadTable] = []
+    max_cons_err = 0.0
+    total_nodes = 0
+    overlap_nodes = 0
+    active_nodes = 0
+    disjoint_untouched = 0
+    max_disjoint_res = 0.0
+    pushdown_by_depth: dict[int, float] = {}
+
+    for h_graph in graph.heads:
+        depths = h_graph.depths
+        dev = next(
+            (lvl.val_a.device for lvl in h_graph.levels.values() if lvl.num_nodes > 0),
+            torch.device("cpu"),
+        )
+        out_levels: dict[int, LatticeLevelTable] = {}
+        r_in_a_map: dict[int, torch.Tensor] = {}
+        r_in_b_map: dict[int, torch.Tensor] = {}
+        has_inc_a_map: dict[int, torch.Tensor] = {}
+        has_inc_b_map: dict[int, torch.Tensor] = {}
+
+        with _disable_autocast(dev):
+            for pos, d in enumerate(depths):
+                lvl = h_graph.levels[d]
+                n = lvl.num_nodes
+                alpha_d = (
+                    float(depth_damping.get(d, 0.0))
+                    if isinstance(depth_damping, Mapping)
+                    else float(depth_damping)
+                )
+                ridge_d: float | None = None
+                if ridge_by_depth is not None:
+                    ridge_d = (
+                        float(ridge_by_depth.get(d, 0.0))
+                        if isinstance(ridge_by_depth, Mapping)
+                        else float(ridge_by_depth)
+                    )
+                m_base, c_out, sig_out, v_out = _compute_level_mass_weighted_base(
+                    lvl, alpha=alpha_d, ridge_alpha=ridge_d, eps=eps
+                )
+                if n == 0:
+                    out_levels[d] = LatticeLevelTable(
+                        depth=d,
+                        coords=lvl.coords,
+                        values=m_base,
+                        mass=c_out,
+                        signatures=sig_out,
+                        conflict=v_out,
+                    )
+                    continue
+
+                ca = lvl.mass_a
+                cb = lvl.mass_b
+                in_a = ca > 0
+                in_b = cb > 0
+                ov = lvl.overlap_mask
+                only_a = in_a & ~in_b
+                only_b = in_b & ~in_a
+                mask_a = in_a.to(torch.float32).unsqueeze(-1)
+                mask_b = in_b.to(torch.float32).unsqueeze(-1)
+
+                if pos == 0 or d not in r_in_a_map:
+                    r_in_a = torch.zeros_like(m_base)
+                    r_in_b = torch.zeros_like(m_base)
+                    has_inc_a = torch.zeros(n, dtype=torch.bool, device=dev)
+                    has_inc_b = torch.zeros(n, dtype=torch.bool, device=dev)
+                    scale_in = 1.0
+                else:
+                    r_in_a = r_in_a_map[d]
+                    r_in_b = r_in_b_map[d]
+                    has_inc_a = has_inc_a_map[d] & in_a
+                    has_inc_b = has_inc_b_map[d] & in_b
+                    d_prev = depths[pos - 1]
+                    scale_in = h_graph.level_scales.get(d_prev, 1.0) / max(
+                        h_graph.level_scales.get(d, 1.0), 1e-8
+                    )
+
+                ra_s = (r_in_a * scale_in) * mask_a
+                rb_s = (r_in_b * scale_in) * mask_b
+                guard_bool = ov | has_inc_a | has_inc_b
+
+                target_a = (lvl.val_a + ra_s) * mask_a
+                target_b = (lvl.val_b + rb_s) * mask_b
+
+                r_ov = (ca.unsqueeze(-1) * ra_s + cb.unsqueeze(-1) * rb_s) / (
+                    c_out.clamp_min(eps).unsqueeze(-1)
+                )
+                m_hat = torch.where(
+                    ov.unsqueeze(-1),
+                    m_base + r_ov,
+                    torch.where(
+                        only_a.unsqueeze(-1),
+                        target_a,
+                        torch.where(only_b.unsqueeze(-1), target_b, m_base),
+                    ),
+                )
+                guard_f = guard_bool.to(torch.float32).unsqueeze(-1)
+                r_out_a = (target_a - m_hat) * mask_a * guard_f
+                r_out_b = (target_b - m_hat) * mask_b * guard_f
+
+                out_levels[d] = LatticeLevelTable(
+                    depth=d,
+                    coords=lvl.coords,
+                    values=m_hat,
+                    mass=c_out,
+                    signatures=sig_out,
+                    conflict=v_out,
+                )
+
+                if return_diagnostics:
+                    total_nodes += n
+                    overlap_nodes += int(ov.sum().item())
+                    active_nodes += int(guard_bool.sum().item())
+                    untouched = ~guard_bool
+                    disjoint_untouched += int(untouched.sum().item())
+                    if bool(untouched.any().item()):
+                        max_disjoint_res = max(
+                            max_disjoint_res,
+                            float((m_hat[untouched] - m_base[untouched]).abs().max().item()),
+                        )
+                    err_a = float(((m_hat + r_out_a - target_a) * mask_a).abs().max().item())
+                    err_b = float(((m_hat + r_out_b - target_b) * mask_b).abs().max().item())
+                    max_cons_err = max(max_cons_err, err_a, err_b)
+                    pushdown_by_depth[d] = pushdown_by_depth.get(d, 0.0) + float(
+                        torch.linalg.vector_norm(r_out_a).item()
+                        + torch.linalg.vector_norm(r_out_b).item()
+                    )
+
+                if pos < len(depths) - 1:
+                    d_next = depths[pos + 1]
+                    edge = h_graph.edges[(d, d_next)]
+                    c_lvl = h_graph.levels[d_next]
+                    n_child = c_lvl.num_nodes
+                    if n_child == 0 or edge.num_edges == 0:
+                        r_in_a_map[d_next] = torch.zeros(
+                            (n_child, h_graph.value_dim), dtype=torch.float32, device=dev
+                        )
+                        r_in_b_map[d_next] = torch.zeros(
+                            (n_child, h_graph.value_dim), dtype=torch.float32, device=dev
+                        )
+                        has_inc_a_map[d_next] = torch.zeros(n_child, dtype=torch.bool, device=dev)
+                        has_inc_b_map[d_next] = torch.zeros(n_child, dtype=torch.bool, device=dev)
+                        continue
+                    p_idx = edge.parent_idx.to(dev)
+                    c_idx = edge.child_idx.to(dev)
+                    ew = edge.weights.to(dev)
+                    act_a = guard_bool[p_idx] & in_a[p_idx] & (c_lvl.mass_a.to(dev) > 0)[c_idx]
+                    act_b = guard_bool[p_idx] & in_b[p_idx] & (c_lvl.mass_b.to(dev) > 0)[c_idx]
+                    # Exact un-distorted Kuhn barycentric prolongation: missing/unguarded parents
+                    # contribute exact 0 residual without amplifying boundary children!
+                    r_in_a_map[d_next] = _scatter_add(
+                        r_out_a[p_idx] * (ew * act_a.to(torch.float32)).unsqueeze(-1), c_idx, n_child
+                    )
+                    r_in_b_map[d_next] = _scatter_add(
+                        r_out_b[p_idx] * (ew * act_b.to(torch.float32)).unsqueeze(-1), c_idx, n_child
+                    )
+                    has_inc_a_map[d_next] = _scatter_add(act_a.to(torch.float32), c_idx, n_child) > 0
+                    has_inc_b_map[d_next] = _scatter_add(act_b.to(torch.float32), c_idx, n_child) > 0
+
+        out_heads.append(
+            LatticeHeadTable(
+                head_id=h_graph.head_id,
+                coord_dim=h_graph.coord_dim,
+                value_dim=h_graph.value_dim,
+                levels=out_levels,
+                sig_dim=h_graph.sig_dim,
+                dense_max_depth=h_graph.dense_max_depth,
+                level_scales=dict(h_graph.level_scales),
+                geometry=h_graph.geometry,
+            )
+        )
+
+    merged = LatticeState(
+        heads=out_heads,
+        coord_dim=graph.coord_dim,
+        value_dim=graph.value_dim,
+        depths=graph.depths,
+        sig_dim=graph.sig_dim,
+        dense_max_depth=graph.dense_max_depth,
+        router_fingerprint=graph.router_fingerprint,
+        geometry=graph.geometry,
+    )
+    if return_diagnostics:
+        return merged, MergeDiagnostics(
+            max_conservation_error=max_cons_err,
+            total_nodes=total_nodes,
+            overlap_nodes=overlap_nodes,
+            guarded_active_nodes=active_nodes,
+            disjoint_untouched_nodes=disjoint_untouched,
+            max_disjoint_residual=max_disjoint_res,
+            pushdown_norm_by_depth=pushdown_by_depth,
+        )
+    return merged
+
+
 def merge_naive_average(
     state_a: LatticeState | LatticeHeadTable,
     state_b: LatticeState | LatticeHeadTable,
@@ -628,6 +854,7 @@ class VCycleLatticeMerger(nn.Module):
         depth_damping: float | Mapping[int, float] = 0.0,
         ridge_by_depth: float | Mapping[int, float] | None = None,
         num_vcycles: int = 2,
+        base_mode: Literal["mass_weighted", "multigrid_pushdown"] = "mass_weighted",
         use_value_mlp: bool = False,
         eps: float = 1e-8,
     ) -> None:
@@ -639,6 +866,9 @@ class VCycleLatticeMerger(nn.Module):
         self.depth_damping = depth_damping
         self.ridge_by_depth = ridge_by_depth
         self.num_vcycles = max(1, int(num_vcycles))
+        if base_mode not in ("mass_weighted", "multigrid_pushdown"):
+            raise ValueError(f"Unsupported base_mode: {base_mode!r}")
+        self.base_mode: Literal["mass_weighted", "multigrid_pushdown"] = base_mode
         self.use_value_mlp = bool(use_value_mlp)  # retained for signature compat; v2 is value-equivariant
         self.eps = float(eps)
 
@@ -755,7 +985,6 @@ class VCycleLatticeMerger(nn.Module):
         diff_sq = (diff * diff).sum(dim=-1)
         diff_norm = diff_sq.clamp_min(0.0).sqrt()
         rel_diff = diff_norm / n_sum
-        rel_norm_self = n_self / n_sum
         val_cos = torch.where(overlap_bool, _safe_cos(v_self, v_other, self.eps), torch.zeros_like(c_sum))
 
         # Scale-invariant relative conflict ratio (invariant to V -> lambda * V!)
@@ -1144,7 +1373,24 @@ class VCycleLatticeMerger(nn.Module):
                 + gb[:, 2:3] * ((u_b_map[d] - mb) * has_ub_f)
             )
             delta = delta_raw * guard
-            m_hat = mb + delta
+            if self.base_mode == "multigrid_pushdown":
+                only_a = in_a_bool & ~in_b_bool
+                only_b = in_b_bool & ~in_a_bool
+                r_ov = (ca.unsqueeze(-1) * r_in_a_scaled + cb.unsqueeze(-1) * r_in_b_scaled) / (
+                    (ca + cb).clamp_min(self.eps).unsqueeze(-1)
+                )
+                m_anchor = torch.where(
+                    overlap_bool.unsqueeze(-1),
+                    mb + r_ov,
+                    torch.where(
+                        only_a.unsqueeze(-1),
+                        target_a,
+                        torch.where(only_b.unsqueeze(-1), target_b, mb),
+                    ),
+                )
+            else:
+                m_anchor = mb
+            m_hat = m_anchor + delta
             m_hat_c1[d] = m_hat
 
             # EXPLICITLY CONSERVED push-down residuals: M_hat(x) + r_out_b(x) == T_b(x) identically!
@@ -1238,16 +1484,27 @@ class VCycleLatticeMerger(nn.Module):
                 logit_a = self.edge_router_out(self.edge_router_hidden(e_feat_a)).squeeze(-1).clamp(-2.5, 2.5)
                 logit_b = self.edge_router_out(self.edge_router_hidden(e_feat_b)).squeeze(-1).clamp(-2.5, 2.5)
 
-                active_edge_a = p_guard_e & p_in_a_e & c_in_a_e
-                active_edge_b = p_guard_e & p_in_b_e & c_in_b_e
+                in_branch_a = p_in_a_e & c_in_a_e
+                in_branch_b = p_in_b_e & c_in_b_e
+                active_edge_a = p_guard_e & in_branch_a
+                active_edge_b = p_guard_e & in_branch_b
 
-                w_a_raw = ew * torch.exp(logit_a) * active_edge_a.to(torch.float32)
-                w_b_raw = ew * torch.exp(logit_b) * active_edge_b.to(torch.float32)
+                # Preserve exact Kuhn barycentric parent-weight budget across ALL in-branch
+                # parent edges (including unguarded parents whose residual is 0) so boundary
+                # children adjacent to disjoint parents NEVER suffer 2x-k*x residual over-injection!
+                ew_branch_a = _scatter_add(ew * in_branch_a.to(torch.float32), c_idx, n_child)
+                ew_branch_b = _scatter_add(ew * in_branch_b.to(torch.float32), c_idx, n_child)
+                w_a_all = ew * torch.exp(logit_a) * in_branch_a.to(torch.float32)
+                w_b_all = ew * torch.exp(logit_b) * in_branch_b.to(torch.float32)
 
-                w_a_den = _scatter_add(w_a_raw, c_idx, n_child).clamp_min(1e-8)[c_idx]
-                w_b_den = _scatter_add(w_b_raw, c_idx, n_child).clamp_min(1e-8)[c_idx]
-                w_a = torch.where(active_edge_a, w_a_raw / w_a_den, torch.zeros_like(w_a_raw))
-                w_b = torch.where(active_edge_b, w_b_raw / w_b_den, torch.zeros_like(w_b_raw))
+                w_a_den = _scatter_add(w_a_all, c_idx, n_child).clamp_min(1e-8)[c_idx]
+                w_b_den = _scatter_add(w_b_all, c_idx, n_child).clamp_min(1e-8)[c_idx]
+                w_a = torch.where(
+                    active_edge_a, w_a_all * (ew_branch_a[c_idx] / w_a_den), torch.zeros_like(w_a_all)
+                )
+                w_b = torch.where(
+                    active_edge_b, w_b_all * (ew_branch_b[c_idx] / w_b_den), torch.zeros_like(w_b_all)
+                )
 
                 r_in_a_map[d_next] = _scatter_add(r_out_a[p_idx] * w_a.unsqueeze(-1), c_idx, n_child)
                 r_in_b_map[d_next] = _scatter_add(r_out_b[p_idx] * w_b.unsqueeze(-1), c_idx, n_child)
@@ -1620,7 +1877,8 @@ class VCycleLatticeMerger(nn.Module):
         )
         if can_pack:
             packed_graph, head_counts = self._pack_multihead_graph(graph)
-            packed_out, h_diag = self._merge_head(packed_graph, ridge_by_depth=ridge_by_depth)
+            with _disable_autocast(next(self.parameters()).device):
+                packed_out, h_diag = self._merge_head(packed_graph, ridge_by_depth=ridge_by_depth)
             out_heads: list[LatticeHeadTable] = []
             for h_idx, h_orig in enumerate(graph.heads):
                 h_levels: dict[int, LatticeLevelTable] = {}
@@ -1680,17 +1938,18 @@ class VCycleLatticeMerger(nn.Module):
         max_disjoint_res = 0.0
         pushdown_by_depth: dict[int, float] = {}
 
-        for h_graph in graph.heads:
-            h_out, h_diag = self._merge_head(h_graph, ridge_by_depth=ridge_by_depth)
-            out_heads.append(h_out)
-            max_cons_err = max(max_cons_err, h_diag["max_conservation_error"])
-            total_nodes += h_diag["total_nodes"]
-            overlap_nodes += h_diag["overlap_nodes"]
-            active_nodes += h_diag["guarded_active_nodes"]
-            disjoint_untouched += h_diag["disjoint_untouched_nodes"]
-            max_disjoint_res = max(max_disjoint_res, h_diag["max_disjoint_residual"])
-            for d, norm_val in h_diag["pushdown_norm_by_depth"].items():
-                pushdown_by_depth[d] = pushdown_by_depth.get(d, 0.0) + norm_val
+        with _disable_autocast(next(self.parameters()).device):
+            for h_graph in graph.heads:
+                h_out, h_diag = self._merge_head(h_graph, ridge_by_depth=ridge_by_depth)
+                out_heads.append(h_out)
+                max_cons_err = max(max_cons_err, h_diag["max_conservation_error"])
+                total_nodes += h_diag["total_nodes"]
+                overlap_nodes += h_diag["overlap_nodes"]
+                active_nodes += h_diag["guarded_active_nodes"]
+                disjoint_untouched += h_diag["disjoint_untouched_nodes"]
+                max_disjoint_res = max(max_disjoint_res, h_diag["max_disjoint_residual"])
+                for d, norm_val in h_diag["pushdown_norm_by_depth"].items():
+                    pushdown_by_depth[d] = pushdown_by_depth.get(d, 0.0) + norm_val
 
         merged = LatticeState(
             heads=out_heads,
@@ -2344,5 +2603,6 @@ __all__ = [
     "build_episode_from_kv_chunks",
     "generate_synthetic_episode",
     "merge_mass_weighted",
+    "merge_multigrid_pushdown",
     "merge_naive_average",
 ]
