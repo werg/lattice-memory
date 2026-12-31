@@ -508,3 +508,58 @@ def test_two_pass_streaming_build_mmap_zero_weight_skip_and_sparse_node_rms(tmp_
     after_m, after_v = mem._mmap_tables[3]._read_unique(np.array([0, 1, 2, 3]), torch.device("cpu"))
     assert not torch.allclose(after_v, before_v)
     assert bool((after_m >= 1.0).all().item())
+
+
+def test_sparse_leaves_working_set_seesaw_and_rollback(tmp_path) -> None:
+    """100B-scale Seesaw Phase 1: optimize ONLY queried rows on quantized + mmap tables with O(U) rollback."""
+    torch.manual_seed(91)
+    cfg = LatticeConfig(
+        key_dim=32,
+        value_dim=48,
+        simplex_dim=6,
+        dyadic_depths=(2, 3, 4),
+        num_paths=4,
+        dtype="int8",
+        offload_min_depth=4,
+        mmap_dir=str(tmp_path / "mmap_seesaw"),
+    )
+    mem = DifferentiableLatticeMemory(cfg)
+    k = torch.randn(16, 32)
+    v_init = torch.randn(16, 48)
+    v_target = torch.randn(16, 48)
+    mem.write_two_pass([(k[:8], v_init[:8]), (k[8:], v_init[8:])], coarse_levels=1)
+
+    with torch.no_grad():
+        init_out = mem.read(k).values.clone()
+        init_loss = float(F.mse_loss(init_out, v_target).item())
+        init_active_counts = mem.active_slot_counts()
+
+    updater = SparseNodeRMSUpdater(mem, lr=0.08, anchor_weight=1e-2, capture_anchor=True)
+    for _ in range(25):
+        leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        ro = mem.read(k, sparse_leaves=leaves)
+        assert len(leaves) == mem.num_levels
+        loss = F.mse_loss(ro.values, v_target)
+        loss.backward()
+        updated = updater.step_leaves(leaves, preserve_blank_rows=True)
+        assert updated > 0
+
+    with torch.no_grad():
+        opt_out = mem.read(k).values.clone()
+        opt_loss = float(F.mse_loss(opt_out, v_target).item())
+        opt_cos = float(F.cosine_similarity(opt_out, v_target, dim=-1).mean().item())
+        # Blank rows remained strictly blank!
+        assert mem.active_slot_counts() == init_active_counts
+    assert opt_loss < init_loss * 0.25, f"Sparse working-set Seesaw should cut loss >75%, got {init_loss} -> {opt_loss}"
+    assert opt_cos > 0.90, f"Expected >0.90 cosine after sparse Seesaw, got {opt_cos:.4f}"
+    assert updater.touched_node_count > 0
+
+    # O(U) exact rollback restores pre-session output bit-for-bit across int8 AND mmap levels!
+    restored = updater.restore_anchor()
+    assert restored == updater.touched_node_count
+    with torch.no_grad():
+        rolled_back = mem.read(k).values
+    assert torch.allclose(rolled_back, init_out, atol=1e-3), (
+        f"Rollback mismatch: max diff {(rolled_back - init_out).abs().max().item()}"
+    )
+

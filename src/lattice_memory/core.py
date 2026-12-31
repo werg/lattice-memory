@@ -375,7 +375,12 @@ class SparseNodeRMSUpdater:
     """Per-node scalar RMSProp/Adafactor updater for 10B-100B+ lattice parameter tables.
 
     Stores ONLY 1 float32 scalar per lattice node (4 bytes/node -> 52 MB for 13M nodes / 100B params,
-    vs 800 GB for dense Adam!) and updates strictly the unique touched rows on any dense or mmap level.
+    vs 800 GB for dense Adam!) and updates strictly the unique touched rows on any dense, quantized
+    (``int8``/``int4``), or disk-backed ``mmap`` level.
+
+    With ``capture_anchor=True``, lazily caches ONLY the pre-session ``(mass, val_sum)`` of rows
+    actually modified so Seesaw Phase 1 gets L2 anchoring AND O(U) exact rollback on rejection with
+    ZERO full-table copies.
     """
 
     def __init__(
@@ -386,21 +391,99 @@ class SparseNodeRMSUpdater:
         beta: float = 0.99,
         eps: float = 1e-6,
         weight_decay: float = 0.0,
+        anchor_weight: float = 0.0,
+        grad_clip: float = 1.0,
+        capture_anchor: bool = False,
     ) -> None:
         self.mem = mem
         self.lr = float(lr)
         self.beta = float(beta)
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
+        self.anchor_weight = float(anchor_weight)
+        self.grad_clip = float(grad_clip)
+        self.capture_anchor = bool(capture_anchor or anchor_weight > 0.0)
         # 1 float32 scalar per node across all levels (52 MB at 13M nodes!)
         self.node_v_sq: list[np.ndarray] = [np.zeros(size, dtype=np.float32) for size in mem.table_sizes]
+        self._anchor_mass: list[dict[int, float]] = [{} for _ in range(mem.num_levels)]
+        self._anchor_val: list[dict[int, np.ndarray]] = [{} for _ in range(mem.num_levels)]
+        self._touched_rows: list[set[int]] = [set() for _ in range(mem.num_levels)]
 
     @property
     def state_bytes(self) -> int:
         return sum(int(arr.nbytes) for arr in self.node_v_sq)
 
+    @property
+    def touched_node_count(self) -> int:
+        return sum(len(s) for s in self._touched_rows)
+
+    def _read_rows_fp32(self, lvl: int, uniq_np: np.ndarray, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mem.is_level_offloaded(lvl):
+            return self.mem._mmap_tables[lvl]._read_unique(uniq_np, dev)
+        uniq_t = torch.from_numpy(uniq_np).to(device=dev, dtype=torch.long)
+        m_old = self.mem.mass_table(lvl)[uniq_t].float()
+        raw_v = self.mem.val_sum_table(lvl)[uniq_t]
+        sc_tbl = self.mem.val_scale_table(lvl)
+        if self.mem.config.is_int4 and sc_tbl is not None:
+            v_old = dequantize_int4_rows(raw_v, sc_tbl[uniq_t], self.mem.config.value_dim)
+        elif self.mem.config.is_int8 and sc_tbl is not None:
+            v_old = raw_v.float() * sc_tbl[uniq_t].float().unsqueeze(-1)
+        else:
+            v_old = raw_v.float()
+        return m_old, v_old
+
+    def _write_rows_fp32(self, lvl: int, uniq_np: np.ndarray, new_m: torch.Tensor, new_v: torch.Tensor) -> None:
+        if self.mem.is_level_offloaded(lvl):
+            self.mem._mmap_tables[lvl]._write_unique(uniq_np, new_m, new_v)
+            return
+        dev = self.mem.mass_table(lvl).device
+        uniq_t = torch.from_numpy(uniq_np).to(device=dev, dtype=torch.long)
+        self.mem.mass_table(lvl)[uniq_t] = new_m.to(device=dev, dtype=torch.float32)
+        new_v_dev = new_v.to(device=dev, dtype=torch.float32)
+        if self.mem.config.is_int4:
+            q, sc = quantize_int4_rows(new_v_dev)
+            self.mem.val_sum_table(lvl)[uniq_t] = q
+            sc_tbl = self.mem.val_scale_table(lvl)
+            assert sc_tbl is not None
+            sc_tbl[uniq_t] = sc
+        elif self.mem.config.is_int8:
+            q, sc = _quantize_int8_rows(new_v_dev)
+            self.mem.val_sum_table(lvl)[uniq_t] = q
+            sc_tbl = self.mem.val_scale_table(lvl)
+            assert sc_tbl is not None
+            sc_tbl[uniq_t] = sc
+        else:
+            self.mem.val_sum_table(lvl)[uniq_t] = new_v_dev.to(self.mem.storage_dtype)
+
     @torch.no_grad()
-    def step_level(self, lvl: int, flat_idx: torch.Tensor, grad_val_sum: torch.Tensor) -> int:
+    def restore_anchor(self) -> int:
+        """Restore every modified row back to its exact pre-session ``(mass, val_sum)`` in O(U) time."""
+        restored = 0
+        dev = self.mem.level_logits.device
+        for lvl in range(self.mem.num_levels):
+            anc_v = self._anchor_val[lvl]
+            anc_m = self._anchor_mass[lvl]
+            if not anc_v:
+                continue
+            rows = sorted(anc_v.keys())
+            uniq_np = np.asarray(rows, dtype=np.int64)
+            m_t = torch.tensor([anc_m[r] for r in rows], dtype=torch.float32, device=dev)
+            v_t = torch.from_numpy(np.stack([anc_v[r] for r in rows], axis=0)).to(device=dev, dtype=torch.float32)
+            self._write_rows_fp32(lvl, uniq_np, m_t, v_t)
+            restored += len(rows)
+        return restored
+
+    @torch.no_grad()
+    def step_level(
+        self,
+        lvl: int,
+        flat_idx: torch.Tensor,
+        grad_val_sum: torch.Tensor,
+        *,
+        lr_scale: float = 1.0,
+        skip_zero_grad: bool = True,
+        preserve_blank_rows: bool = False,
+    ) -> int:
         """Apply sparse row-wise RMS gradient update on ``lvl`` strictly for touched unique rows."""
         if flat_idx.numel() == 0:
             return 0
@@ -413,46 +496,97 @@ class SparseNodeRMSUpdater:
         agg_g = torch.zeros((u_len, v_dim), dtype=torch.float32, device=dev).scatter_add(
             0, inv_t.unsqueeze(-1).expand(-1, v_dim), grad_val_sum.float()
         )
+        if skip_zero_grad:
+            nz_mask = (agg_g * agg_g).sum(dim=-1) > 1e-24
+            if not bool(nz_mask.any().item()):
+                return 0
+            if not bool(nz_mask.all().item()):
+                nz_np = nz_mask.detach().cpu().numpy()
+                uniq = uniq[nz_np]
+                agg_g = agg_g[nz_mask]
+
+        old_m, old_v = self._read_rows_fp32(lvl, uniq, dev)
+        if preserve_blank_rows:
+            pop = old_m > 1e-6
+            if not bool(pop.any().item()):
+                return 0
+            if not bool(pop.all().item()):
+                pop_np = pop.detach().cpu().numpy()
+                uniq = uniq[pop_np]
+                agg_g = agg_g[pop]
+                old_m = old_m[pop]
+                old_v = old_v[pop]
+
+        anc_t: torch.Tensor | None = None
+        if self.capture_anchor:
+            anc_m = self._anchor_mass[lvl]
+            anc_v = self._anchor_val[lvl]
+            old_m_cpu = old_m.detach().cpu().numpy()
+            old_v_cpu = old_v.detach().cpu().numpy()
+            for i_r, r_id in enumerate(uniq.tolist()):
+                if r_id not in anc_v:
+                    anc_m[r_id] = float(old_m_cpu[i_r])
+                    anc_v[r_id] = old_v_cpu[i_r].copy()
+            if self.anchor_weight > 0.0:
+                anc_stack = np.stack([anc_v[r_id] for r_id in uniq.tolist()], axis=0)
+                anc_t = torch.from_numpy(anc_stack).to(device=dev, dtype=torch.float32)
+
+        if self.grad_clip > 0.0:
+            gnorm = float(agg_g.norm().item())
+            if gnorm > self.grad_clip and math.isfinite(gnorm):
+                agg_g = agg_g * (self.grad_clip / (gnorm + 1e-12))
+
         # Per-node mean squared gradient (1 scalar per touched node!)
         row_msq = (agg_g * agg_g).mean(dim=-1).detach().cpu().numpy()
         v_sq = self.node_v_sq[lvl]
-        v_sq[uniq] = self.beta * v_sq[uniq] + (1.0 - self.beta) * row_msq
+        first_touch = v_sq[uniq] == 0.0
+        v_sq[uniq] = np.where(first_touch, row_msq, self.beta * v_sq[uniq] + (1.0 - self.beta) * row_msq)
         denom = torch.from_numpy(np.sqrt(v_sq[uniq]) + self.eps).to(device=dev, dtype=torch.float32).unsqueeze(-1)
-        step_delta = self.lr * (agg_g / denom)
+        eff_lr = self.lr * float(lr_scale)
+        # Scale val_sum step by node mass so val_mean = val_sum / mass updates uniformly across coarse & fine levels!
+        new_m = old_m if preserve_blank_rows else old_m.clamp(min=1.0)
+        mass_scale = new_m.clamp(min=1e-6).unsqueeze(-1)
+        step_delta = eff_lr * mass_scale * (agg_g / denom)
 
-        if self.mem.is_level_offloaded(lvl):
-            tbl = self.mem._mmap_tables[lvl]
-            old_m, old_v = tbl._read_unique(uniq, dev)
-            if self.weight_decay > 0.0:
-                old_v = old_v * (1.0 - self.lr * self.weight_decay)
-            new_v = old_v - step_delta
-            new_m = old_m.clamp(min=1.0)
-            tbl._write_unique(uniq, new_m, new_v)
-            return u_len
-
-        uniq_t = torch.from_numpy(uniq).to(device=dev, dtype=torch.long)
-        m_tbl = self.mem.mass_table(lvl)
-        v_fp = self.mem.val_sum_fp32(lvl)
-        old_v = v_fp[uniq_t]
         if self.weight_decay > 0.0:
-            old_v = old_v * (1.0 - self.lr * self.weight_decay)
+            old_v = old_v * (1.0 - eff_lr * self.weight_decay)
+        if anc_t is not None and self.anchor_weight > 0.0:
+            # Decoupled mass-invariant L2 anchor pull back toward pre-cycle M_0!
+            old_v = old_v - min(0.5, eff_lr * self.anchor_weight) * (old_v - anc_t)
         new_v = old_v - step_delta
-        m_tbl[uniq_t] = m_tbl[uniq_t].clamp(min=1.0)
-        if self.mem.config.is_int4:
-            q, sc = quantize_int4_rows(new_v)
-            self.mem.val_sum_table(lvl)[uniq_t] = q
-            sc_tbl = self.mem.val_scale_table(lvl)
-            assert sc_tbl is not None
-            sc_tbl[uniq_t] = sc
-        elif self.mem.config.is_int8:
-            q, sc = _quantize_int8_rows(new_v)
-            self.mem.val_sum_table(lvl)[uniq_t] = q
-            sc_tbl = self.mem.val_scale_table(lvl)
-            assert sc_tbl is not None
-            sc_tbl[uniq_t] = sc
-        else:
-            self.mem.val_sum_table(lvl)[uniq_t] = new_v.to(self.mem.storage_dtype)
-        return u_len
+        self._write_rows_fp32(lvl, uniq, new_m, new_v)
+        self._touched_rows[lvl].update(uniq.tolist())
+        return int(len(uniq))
+
+    @torch.no_grad()
+    def step_leaves(
+        self,
+        leaves: Sequence[tuple[int, torch.Tensor, torch.Tensor]],
+        *,
+        lr_scale: float = 1.0,
+        preserve_blank_rows: bool = True,
+    ) -> int:
+        """Consume ``(lvl, uniq_idx, v_leaf)`` tuples collected by ``read(..., sparse_leaves=...)``."""
+        by_lvl_idx: dict[int, list[torch.Tensor]] = {}
+        by_lvl_grad: dict[int, list[torch.Tensor]] = {}
+        for lvl, idx, leaf in leaves:
+            if leaf.grad is None or idx.numel() == 0:
+                continue
+            by_lvl_idx.setdefault(int(lvl), []).append(idx)
+            by_lvl_grad.setdefault(int(lvl), []).append(leaf.grad)
+        total = 0
+        for lvl, idxs in by_lvl_idx.items():
+            cat_idx = torch.cat(idxs, dim=0)
+            cat_g = torch.cat(by_lvl_grad[lvl], dim=0)
+            total += self.step_level(
+                lvl,
+                cat_idx,
+                cat_g,
+                lr_scale=lr_scale,
+                skip_zero_grad=True,
+                preserve_blank_rows=preserve_blank_rows,
+            )
+        return total
 
 
 @dataclass
@@ -986,13 +1120,47 @@ class DifferentiableLatticeMemory(nn.Module):
         slot_idx: torch.Tensor,  # (N, P, k)
         bary_w: torch.Tensor,  # (N, P, k)
         state: LatticeMemoryState,
+        *,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Read one layer -> (level_val [N, m], path_val [N, P, m], mean_occ [N], path_occ [N, P], path_cons [N])."""
         N, P, k = slot_idx.shape
         flat_idx = slot_idx.reshape(-1)
         flat_bw = bary_w.reshape(-1)
 
-        if self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
+        if sparse_leaves is not None:
+            # Working-set sparse leaf gather: ZERO full-table fp32 copies, works on bf16/int8/int4/mmap!
+            nz_pos = (flat_bw > 1e-6).nonzero(as_tuple=False).squeeze(-1)
+            m_flat = torch.zeros(flat_idx.numel(), dtype=torch.float32, device=slot_idx.device)
+            vs_flat = torch.zeros(
+                (flat_idx.numel(), self.config.value_dim), dtype=torch.float32, device=slot_idx.device
+            )
+            if nz_pos.numel() > 0:
+                act_idx = flat_idx[nz_pos]
+                uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
+                if self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
+                    uniq_np = uniq_idx.detach().cpu().numpy()
+                    m_u, vs_u = self._mmap_tables[lvl]._read_unique(uniq_np, slot_idx.device)
+                else:
+                    m_tbl = state.masses[lvl]
+                    v_tbl = state.val_sums[lvl]
+                    assert m_tbl is not None and v_tbl is not None
+                    m_u = m_tbl[uniq_idx].detach().float()
+                    raw_u = v_tbl[uniq_idx]
+                    sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+                    if raw_u.dtype == torch.uint8 and sc_tbl is not None:
+                        vs_u = dequantize_int4_rows(raw_u, sc_tbl[uniq_idx], self.config.value_dim)
+                    elif raw_u.dtype == torch.int8 and sc_tbl is not None:
+                        vs_u = raw_u.float() * sc_tbl[uniq_idx].float().unsqueeze(-1)
+                    else:
+                        vs_u = raw_u.float()
+                v_leaf = vs_u.detach().float().requires_grad_(True)
+                sparse_leaves.append((lvl, uniq_idx.detach(), v_leaf))
+                m_flat = m_flat.index_put((nz_pos,), m_u[inv])
+                vs_flat = vs_flat.index_put((nz_pos,), v_leaf[inv])
+            mass = m_flat.reshape(N, P, k)
+            val_sum = vs_flat.reshape(N, P, k, self.config.value_dim)
+        elif self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
             # Zero-weight Kuhn vertex filtering: skips ~70% of zero-weight vertices on mmap!
             m_flat, vs_flat = self._mmap_tables[lvl].gather(flat_idx, slot_idx.device, weights=flat_bw)
             mass = m_flat.reshape(N, P, k)
@@ -1033,6 +1201,7 @@ class DifferentiableLatticeMemory(nn.Module):
         *,
         state: LatticeMemoryState | None = None,
         return_details: bool = True,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> LatticeReadout:
         """Read from the shared curved-walk graded lattice (returning summed + L depth + P walk slots)."""
         if keys.shape[-1] != self.config.key_dim:
@@ -1057,7 +1226,9 @@ class DifferentiableLatticeMemory(nn.Module):
                 p_lvl = walks[:, :, lvl, :]
                 verts, bary_w = kuhn_barycentric_triangulate(p_lvl, d)
                 slot_idx = self._level_indices(verts, lvl)
-                lv, pv, lo, po, lc = self._read_level_from_state(lvl, slot_idx, bary_w, st)
+                lv, pv, lo, po, lc = self._read_level_from_state(
+                    lvl, slot_idx, bary_w, st, sparse_leaves=sparse_leaves
+                )
                 total_val = total_val + lv
                 path_val_acc = path_val_acc + pv
                 path_occ_acc = path_occ_acc + po
@@ -1350,9 +1521,10 @@ class DifferentiableLatticeMemory(nn.Module):
         ngram_order: int = 1,
         mode: str = "rich",  # "rich" (K = L + P scale & walk slots) | "levels" (K = L) | "sum" (K = 1)
         state: LatticeMemoryState | None = None,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> RetrievedBank:
         """Return a ``RetrievedBank`` for downstream cross-attention (default: rich ``K = L + P`` neighborhood!)."""
-        out = self.read(query_keys, state=state, return_details=(mode != "sum"))
+        out = self.read(query_keys, state=state, return_details=(mode != "sum"), sparse_leaves=sparse_leaves)
         k_norm = F.normalize(query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
 
         if mode == "rich":
@@ -1401,6 +1573,7 @@ class DifferentiableLatticeMemory(nn.Module):
         ngram_order: int = 1,
         mode: str = "rich",
         state: LatticeMemoryState | None = None,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> RetrievedBank:
         """Vectorized multi-query retrieval: flattens Q specialized queries into ``Q * K`` rich slots!"""
         if multi_queries.ndim < 3:
@@ -1408,7 +1581,9 @@ class DifferentiableLatticeMemory(nn.Module):
         lead_shape = multi_queries.shape[:-2]
         Q = multi_queries.shape[-2]
         flat_q = multi_queries.reshape(-1, self.config.key_dim)
-        bank = self.retrieve_bank(flat_q, ngram_order=ngram_order, mode=mode, state=state)
+        bank = self.retrieve_bank(
+            flat_q, ngram_order=ngram_order, mode=mode, state=state, sparse_leaves=sparse_leaves
+        )
         # bank tensors have shape (1, N*Q, K, ...) -> reshape to (*lead_shape, Q*K, ...)
         K = bank.shared_payloads.shape[-2]
         QK = Q * K
