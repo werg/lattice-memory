@@ -1,0 +1,61 @@
+{
+  "mode": "text_shard",
+  "shard": {
+    "path": "/home/werg/.cache/lattice-memory/shards/HuggingFaceFW__fineweb-edu/sample/10BT/000_00000.parquet",
+    "tokenizer": "gpt2",
+    "vocab_size": 24128,
+    "train_tokens": 270000,
+    "val_tokens": 30000,
+    "seq_len": 128,
+    "bytes_per_token": 4.618,
+    "rare_max_count": 3
+  },
+  "corpus_chunks": 512,
+  "preset": "tiny",
+  "results": {
+    "NoKB": {
+      "active_params": 25944268,
+      "stored_memory_params": 0,
+      "val_nll": 7.1576,
+      "val_ppl": 1283.8,
+      "val_bpb": 2.2362,
+      "rare_entity_nll": 13.1834,
+      "rare_entity_ppl": 531451.82,
+      "rare_tokens_eval": 10203,
+      "step_ms": 93.09
+    },
+    "Engram": {
+      "active_params": 26076109,
+      "stored_memory_params": 2097152,
+      "val_nll": 7.2545,
+      "val_ppl": 1414.5,
+      "val_bpb": 2.2665,
+      "rare_entity_nll": 13.3166,
+      "rare_entity_ppl": 607188.3,
+      "rare_tokens_eval": 10203,
+      "step_ms": 94.99
+    },
+    "ProductKey": {
+      "active_params": 26157260,
+      "stored_memory_params": 1064960,
+      "val_nll": 7.1565,
+      "val_ppl": 1282.43,
+      "val_bpb": 2.2359,
+      "rare_entity_nll": 13.1852,
+      "rare_entity_ppl": 532422.41,
+      "rare_tokens_eval": 10203,
+      "step_ms": 96.83
+    },
+    "NanoLattice": {
+      "active_params": 28926833,
+      "stored_memory_params": 62755840,
+      "val_nll": 7.0754,
+      "val_ppl": 1182.54,
+      "val_bpb": 2.2105,
+      "rare_entity_nll": 13.2686,
+      "rare_entity_ppl": 578734.36,
+      "rare_tokens_eval": 10203,
+      "step_ms": 1072.85
+    }
+  }
+}
