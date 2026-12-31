@@ -43,6 +43,7 @@ __all__ = [
     "DEFAULT_CONSECUTIVE_DEPTHS",
     "LatticeConfig",
     "LatticeReadout",
+    "SparseLatticeOverlay",
     "LatticeMemoryState",
     "SharedSimplexRouter",
     "MultiQueryLatticeProjector",
@@ -1031,6 +1032,20 @@ class LatticeMemoryState:
     val_scales: tuple[torch.Tensor | None, ...] = ()
 
 
+@dataclass
+class SparseLatticeOverlay:
+    """Differentiable O(U) sparse batch overlay merged on top of a 1B-100B+ lattice table.
+
+    Stores ONLY the sorted unique node IDs touched by a training minibatch at each level l,
+    enabling exact end-to-end differentiable write->read co-training at 1B-100B+ stored params
+    in ~20 MB of autograd scratch without allocating full dense float32 tables!
+    """
+
+    sorted_ids: tuple[torch.Tensor, ...]
+    delta_masses: tuple[torch.Tensor, ...]
+    delta_val_sums: tuple[torch.Tensor, ...]
+
+
 class DifferentiableLatticeMemory(nn.Module):
     """Shared-Parameter Curved-Walk Graded Lattice Memory (v4.4)."""
 
@@ -1433,6 +1448,29 @@ class DifferentiableLatticeMemory(nn.Module):
         )
         return slot_idx_all, bary_w_all
 
+    def _read_unique_from_state(
+        self, lvl: int, uniq_idx: torch.Tensor, state: LatticeMemoryState
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather detached float32 ``(masses [U], val_sums [U, Dv])`` for unique node IDs (all dtypes + mmap)."""
+        dev = uniq_idx.device
+        v_dim = self.config.value_dim
+        if self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
+            uniq_np = uniq_idx.detach().cpu().numpy()
+            return self._mmap_tables[lvl]._read_unique(uniq_np, dev)
+        m_tbl = state.masses[lvl]
+        v_tbl = state.val_sums[lvl]
+        assert m_tbl is not None and v_tbl is not None
+        m_u = m_tbl[uniq_idx].detach().float()
+        raw_u = v_tbl[uniq_idx]
+        sc_tbl = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+        if raw_u.dtype == torch.uint8 and sc_tbl is not None:
+            v_u = dequantize_int4_rows(raw_u, sc_tbl[uniq_idx], v_dim)
+        elif raw_u.dtype == torch.int8 and sc_tbl is not None:
+            v_u = raw_u.float() * sc_tbl[uniq_idx].float().unsqueeze(-1)
+        else:
+            v_u = raw_u.float()
+        return m_u, v_u.detach()
+
     def _read_level_from_state(
         self,
         lvl: int,
@@ -1441,6 +1479,7 @@ class DifferentiableLatticeMemory(nn.Module):
         state: LatticeMemoryState,
         *,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Read one layer -> (level_val [N, m], path_val [N, P, m], mean_occ [N], path_occ [N, P], path_cons [N])."""
         N, P, k = slot_idx.shape
@@ -1449,6 +1488,60 @@ class DifferentiableLatticeMemory(nn.Module):
         flat_idx = slot_idx.reshape(-1)
         flat_bw = bary_w.reshape(-1)
         scale = self.level_scales()[lvl]
+
+        # O(U) Sparse Differentiable Batch Overlay path: merges fresh differentiable minibatch writes
+        # on top of a 1B-100B+ bf16/int8/int4/mmap background table via deduplicated F.embedding_bag!
+        if sparse_overlay is not None and sparse_leaves is None:
+            nz_pos = torch.nonzero(flat_bw.detach() > 1e-12, as_tuple=False).squeeze(-1)
+            if nz_pos.numel() == 0:
+                z_pv = torch.zeros((N, P, v_dim), dtype=torch.float32, device=dev)
+                z_po = torch.zeros((N, P), dtype=torch.float32, device=dev)
+                z_n = torch.zeros(N, dtype=torch.float32, device=dev)
+                return z_pv.mean(dim=1), z_pv, z_n, z_po, z_n
+
+            act_idx = flat_idx[nz_pos]
+            act_bw = flat_bw[nz_pos]
+            uniq_idx, inv = torch.unique(act_idx, return_inverse=True)
+            bg_m_u, bg_v_u = self._read_unique_from_state(lvl, uniq_idx, state)
+
+            ov_ids = sparse_overlay.sorted_ids[lvl]
+            if ov_ids.numel() > 0:
+                pos = torch.searchsorted(ov_ids, uniq_idx)
+                pos_c = pos.clamp(max=ov_ids.numel() - 1)
+                hit = (pos < ov_ids.numel()) & (ov_ids[pos_c] == uniq_idx)
+                dm_hit = torch.where(hit, sparse_overlay.delta_masses[lvl][pos_c], torch.zeros_like(bg_m_u))
+                dv_hit = torch.where(
+                    hit.unsqueeze(-1), sparse_overlay.delta_val_sums[lvl][pos_c], torch.zeros_like(bg_v_u)
+                )
+                tot_m_u = bg_m_u + dm_hit
+                tot_v_u = bg_v_u + dv_hit
+            else:
+                tot_m_u = bg_m_u
+                tot_v_u = bg_v_u
+
+            occ_u = tot_m_u / (tot_m_u + float(self.config.alpha))
+            val_mean_u = tot_v_u / tot_m_u.clamp(min=1e-6).unsqueeze(-1)
+            act_w = act_bw * occ_u[inv]
+
+            n_bags = N * P
+            bag_ids = torch.div(nz_pos, k, rounding_mode="floor")
+            counts = torch.bincount(bag_ids, minlength=n_bags)
+            offsets = torch.zeros(n_bags, dtype=torch.int64, device=dev)
+            if n_bags > 1:
+                offsets[1:] = torch.cumsum(counts[:-1], dim=0)
+
+            path_occ = torch.zeros(n_bags, dtype=torch.float32, device=dev).scatter_add(0, bag_ids, act_w).reshape(N, P)
+            mean_occ = path_occ.mean(dim=-1)
+            safe_path_sqrt = torch.where(
+                path_occ > 0.0,
+                path_occ.clamp(min=1e-12).sqrt(),
+                torch.zeros_like(path_occ),
+            )
+            path_consensus = (safe_path_sqrt.mean(dim=-1)) ** 2
+            pv_flat = F.embedding_bag(inv, val_mean_u, offsets=offsets, mode="sum", per_sample_weights=act_w)
+            path_val = pv_flat.reshape(N, P, v_dim) * scale
+            level_val = path_val.mean(dim=1)
+            return level_val, path_val, mean_occ, path_occ, path_consensus
 
         # Fast fused zero-materialization path for standard dense/quantized reads (ZERO (N,P,k,m) tensor!).
         if (
@@ -1586,6 +1679,7 @@ class DifferentiableLatticeMemory(nn.Module):
         state: LatticeMemoryState | None = None,
         return_details: bool = True,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
     ) -> LatticeReadout:
         """Read from the shared curved-walk graded lattice (returning summed + L depth + P walk slots)."""
         if keys.shape[-1] != self.config.key_dim:
@@ -1612,7 +1706,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 slot_idx = slot_idx_all[:, :, lvl, :]
                 bary_w = bary_w_all[:, :, lvl, :]
                 lv, pv, lo, po, lc = self._read_level_from_state(
-                    lvl, slot_idx, bary_w, st, sparse_leaves=sparse_leaves
+                    lvl, slot_idx, bary_w, st, sparse_leaves=sparse_leaves, sparse_overlay=sparse_overlay
                 )
                 total_val = total_val + lv
                 path_val_acc = path_val_acc + pv
@@ -2029,6 +2123,113 @@ class DifferentiableLatticeMemory(nn.Module):
                 w = item[2] if len(item) > 2 else None
                 self.write(k, v, weights=w, level_range=(split, self.num_levels))
 
+    def write_sparse_overlay(
+        self,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        *,
+        weights: torch.Tensor | None = None,
+        base_state: LatticeMemoryState | None = None,
+        differentiable: bool = True,
+    ) -> SparseLatticeOverlay:
+        """Build an O(U) differentiable sparse batch overlay on top of any 1B-100B+ lattice table."""
+        if keys.shape[-1] != self.config.key_dim:
+            raise ValueError(f"Expected keys.shape[-1] == {self.config.key_dim}, got {keys.shape[-1]}")
+        if values.shape[-1] != self.config.value_dim:
+            raise ValueError(f"Expected values.shape[-1] == {self.config.value_dim}, got {values.shape[-1]}")
+        flat_k = keys.reshape(-1, self.config.key_dim)
+        flat_v = values.reshape(-1, self.config.value_dim)
+        if flat_k.shape[0] != flat_v.shape[0]:
+            raise ValueError(f"Mismatched key/value batch size: {flat_k.shape[0]} vs {flat_v.shape[0]}")
+        N = flat_k.shape[0]
+        dev = flat_k.device
+        v_dim = self.config.value_dim
+        if N == 0:
+            empty_i = torch.empty(0, dtype=torch.int64, device=dev)
+            empty_m = torch.empty(0, dtype=torch.float32, device=dev)
+            empty_v = torch.empty((0, v_dim), dtype=torch.float32, device=dev)
+            return SparseLatticeOverlay(
+                sorted_ids=tuple(empty_i for _ in range(self.num_levels)),
+                delta_masses=tuple(empty_m for _ in range(self.num_levels)),
+                delta_val_sums=tuple(empty_v for _ in range(self.num_levels)),
+            )
+
+        base = self.current_state() if base_state is None else base_state
+        w_sample = (
+            torch.ones(N, dtype=torch.float32, device=dev)
+            if weights is None
+            else weights.reshape(N).float().clamp(min=0.0)
+        )
+        P = self.config.num_paths
+        k = self.config.simplex_dim
+        ctx = nullcontext() if differentiable else torch.no_grad()
+
+        sorted_ids_list: list[torch.Tensor] = []
+        dm_list: list[torch.Tensor] = []
+        dv_list: list[torch.Tensor] = []
+
+        with ctx, _disable_autocast(dev):
+            walks = self.router(flat_k)
+            slot_idx_all, bary_w_all = self._batched_kuhn_and_rank(walks)
+            residual = flat_v.float()
+            scales = self.level_scales()
+
+            for lvl in range(self.num_levels):
+                slot_idx = slot_idx_all[:, :, lvl, :]
+                bary_w = bary_w_all[:, :, lvl, :]
+                touch_w = bary_w * w_sample[:, None, None]
+                flat_idx = slot_idx.reshape(-1)
+                flat_tw = touch_w.reshape(-1)
+                nz_pos = torch.nonzero(flat_tw.detach() > 1e-12, as_tuple=False).squeeze(-1)
+                if nz_pos.numel() == 0:
+                    sorted_ids_list.append(torch.empty(0, dtype=torch.int64, device=dev))
+                    dm_list.append(torch.empty(0, dtype=torch.float32, device=dev))
+                    dv_list.append(torch.empty((0, v_dim), dtype=torch.float32, device=dev))
+                    continue
+
+                act_idx = flat_idx[nz_pos]
+                act_tw = flat_tw[nz_pos]
+                sup_ids = torch.div(nz_pos, P * k, rounding_mode="floor")
+                uniq_idx, inv = torch.unique(act_idx, sorted=True, return_inverse=True)
+                u_len = uniq_idx.numel()
+
+                agg_dm = torch.zeros(u_len, dtype=torch.float32, device=dev).scatter_add(0, inv, act_tw)
+                order = torch.argsort(inv)
+                counts = torch.bincount(inv, minlength=u_len)
+                offsets = torch.zeros(u_len, dtype=torch.int64, device=dev)
+                if u_len > 1:
+                    offsets[1:] = torch.cumsum(counts[:-1], dim=0)
+                agg_dv = F.embedding_bag(
+                    sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                )
+                sorted_ids_list.append(uniq_idx)
+                dm_list.append(agg_dm)
+                dv_list.append(agg_dv)
+
+                if lvl + 1 < self.num_levels:
+                    bg_m_u, bg_v_u = self._read_unique_from_state(lvl, uniq_idx, base)
+                    tot_m_u = bg_m_u + agg_dm
+                    tot_v_u = bg_v_u + agg_dv
+                    occ_u = tot_m_u / (tot_m_u + float(self.config.alpha))
+                    val_mean_u = tot_v_u / tot_m_u.clamp(min=1e-6).unsqueeze(-1)
+                    act_bw = bary_w.reshape(-1)[nz_pos]
+                    act_ew = act_bw * occ_u[inv]
+                    s_counts = torch.bincount(sup_ids, minlength=N)
+                    s_offsets = torch.zeros(N, dtype=torch.int64, device=dev)
+                    if N > 1:
+                        s_offsets[1:] = torch.cumsum(s_counts[:-1], dim=0)
+                    pred_l = (
+                        F.embedding_bag(inv, val_mean_u, offsets=s_offsets, mode="sum", per_sample_weights=act_ew)
+                        * (scales[lvl] / float(P))
+                    )
+                    residual = residual - pred_l
+
+        return SparseLatticeOverlay(
+            sorted_ids=tuple(sorted_ids_list),
+            delta_masses=tuple(dm_list),
+            delta_val_sums=tuple(dv_list),
+        )
+
     def write_and_read(
         self,
         write_keys: torch.Tensor,
@@ -2116,9 +2317,16 @@ class DifferentiableLatticeMemory(nn.Module):
         mode: str = "rich",  # "rich" (K = L + P scale & walk slots) | "levels" (K = L) | "sum" (K = 1)
         state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
     ) -> RetrievedBank:
         """Return a ``RetrievedBank`` for downstream cross-attention (default: rich ``K = L + P`` neighborhood!)."""
-        out = self.read(query_keys, state=state, return_details=(mode != "sum"), sparse_leaves=sparse_leaves)
+        out = self.read(
+            query_keys,
+            state=state,
+            return_details=(mode != "sum"),
+            sparse_leaves=sparse_leaves,
+            sparse_overlay=sparse_overlay,
+        )
         k_norm = F.normalize(query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
 
         if mode == "rich":
@@ -2168,6 +2376,7 @@ class DifferentiableLatticeMemory(nn.Module):
         mode: str = "rich",
         state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
     ) -> RetrievedBank:
         """Vectorized multi-query retrieval: flattens Q specialized queries into ``Q * K`` rich slots!"""
         if multi_queries.ndim < 3:
@@ -2176,7 +2385,12 @@ class DifferentiableLatticeMemory(nn.Module):
         Q = multi_queries.shape[-2]
         flat_q = multi_queries.reshape(-1, self.config.key_dim)
         bank = self.retrieve_bank(
-            flat_q, ngram_order=ngram_order, mode=mode, state=state, sparse_leaves=sparse_leaves
+            flat_q,
+            ngram_order=ngram_order,
+            mode=mode,
+            state=state,
+            sparse_leaves=sparse_leaves,
+            sparse_overlay=sparse_overlay,
         )
         # bank tensors have shape (1, N*Q, K, ...) -> reshape to (*lead_shape, Q*K, ...)
         K = bank.shared_payloads.shape[-2]

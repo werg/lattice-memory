@@ -1057,6 +1057,44 @@ def test_router_and_mq_projector_bfloat16_weights_mixed_dtype_safe() -> None:
     assert walks2.dtype == torch.float32 and torch.isfinite(walks2).all()
 
 
+def test_sparse_lattice_overlay_matches_dense_write_functional_forward_and_backward() -> None:
+    """O(U) SparseLatticeOverlay must match dense write_functional(differentiable=True) bit-tightly in forward & backward!"""
+    torch.manual_seed(2026)
+    cfg = LatticeConfig(key_dim=24, value_dim=20, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype="float32")
+    mem = DifferentiableLatticeMemory(cfg)
+    # Seed a non-empty background distractor table
+    bg_k = F.normalize(torch.randn(10, 24), dim=-1)
+    bg_v = torch.randn(10, 20)
+    mem.write(bg_k, bg_v)
+
+    wk_a = torch.randn(6, 24, requires_grad=True)
+    wv_a = torch.randn(6, 20, requires_grad=True)
+    qk_a = torch.randn(8, 24, requires_grad=True)
+    st_dense = mem.write_functional(wk_a, wv_a, state=mem.current_state(), differentiable=True)
+    ro_dense = mem.read(qk_a, state=st_dense)
+    loss_dense = ro_dense.values.pow(2).mean() + ro_dense.confidence.pow(2).mean()
+    loss_dense.backward()
+
+    wk_b = wk_a.detach().clone().requires_grad_(True)
+    wv_b = wv_a.detach().clone().requires_grad_(True)
+    qk_b = qk_a.detach().clone().requires_grad_(True)
+    mem.zero_grad()
+    ov = mem.write_sparse_overlay(wk_b, wv_b, differentiable=True)
+    ro_sparse = mem.read(qk_b, sparse_overlay=ov)
+    loss_sparse = ro_sparse.values.pow(2).mean() + ro_sparse.confidence.pow(2).mean()
+    loss_sparse.backward()
+
+    assert torch.allclose(ro_dense.values, ro_sparse.values, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(ro_dense.confidence, ro_sparse.confidence, atol=1e-5, rtol=1e-4)
+    assert wk_a.grad is not None and wk_b.grad is not None
+    assert wv_a.grad is not None and wv_b.grad is not None
+    assert qk_a.grad is not None and qk_b.grad is not None
+    assert torch.allclose(wv_a.grad, wv_b.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(wk_a.grad, wk_b.grad, atol=1e-4, rtol=1e-3)
+    assert torch.allclose(qk_a.grad, qk_b.grad, atol=1e-4, rtol=1e-3)
+
+
+
 
 
 

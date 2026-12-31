@@ -345,17 +345,18 @@ def train_nanolattice_model(
     all_doc_ids, all_cue_pos, all_end_pos = bench.encode_documents(facts, device=device)
     pad_id = bench.tokenizer.pad_id
 
-    # Large-scale mode (e.g. 1B+ params / mmap): never allocate dense fp32 episodic tables;
-    # run true online 1B-100B+ Seesaw co-training (SparseNodeRMSUpdater + value supervision + periodic catch-up & rebuild)!
+    # Large-scale mode (e.g. 1B-100B+ params / mmap): ZERO full dense fp32 episodic tables!
+    # Uses O(U) differentiable SparseLatticeOverlay merged live on top of the 1B-100B+ int4/mmap distractor table!
     large_scale_mode = (
         model.memory.config.total_value_params() > 64_000_000
         or bool(model.memory._mmap_tables)
     )
     if large_scale_mode:
-        model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
-        sparse_updater = SparseNodeRMSUpdater(model.memory, lr=2e-2, anchor_weight=0.01, capture_anchor=False)
-    else:
-        sparse_updater = None
+        # Seed a lightweight distractor background in the 1B+ table so batch overlays learn crisp separation
+        bg_n = min(n_facts, 256)
+        model.ingest_documents(
+            all_doc_ids[:bg_n], all_cue_pos[:bg_n], all_end_pos[:bg_n], pad_id=pad_id, clear_first=True
+        )
 
     _sync_device(device)
     t_start = time.perf_counter()
@@ -366,14 +367,14 @@ def train_nanolattice_model(
         lr_scale = trapezoidal_lr_scale(step, steps)
         opt.set_lr_scale(lr_scale)
         if large_scale_mode and step > 0 and rebuild_every > 0 and (step % rebuild_every == 0):
-            # True Seesaw catch-up: distill SparseNodeRMS memory improvements back into source_writer before wipe-rebuild!
-            _large_scale_writer_catchup(
-                model, all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, steps=12, sample_n=128
+            # Refresh background distractors with current trained writer/router so background never goes stale
+            bg_idx = rng.sample(range(n_facts), min(n_facts, 256))
+            bg_t = torch.tensor(bg_idx, dtype=torch.long, device=device)
+            model.ingest_documents(
+                all_doc_ids[bg_t], all_cue_pos[bg_t], all_end_pos[bg_t], pad_id=pad_id, clear_first=True
             )
-            model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
 
         opt.zero_grad()
-        step_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
         step_loss_sum = 0.0
 
         for _micro in range(accum):
@@ -407,12 +408,12 @@ def train_nanolattice_model(
                         base_st = model.memory.write_functional(dk, dv, state=base_st, differentiable=False)
                     w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
                     ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
-                    leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
+                    ep_overlay = None
                 else:
-                    # Keep BOTH w_keys AND w_vals supervised in 1B+ mode so source_writer learns rich encodings!
+                    # O(U) differentiable sparse batch overlay on top of the 1B-100B+ int4/mmap table!
                     w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
                     ep_state = None
-                    leaves = []
+                    ep_overlay = model.memory.write_sparse_overlay(w_keys, w_vals, differentiable=True)
 
                 out_main = model(
                     q_inp,
@@ -421,7 +422,7 @@ def train_nanolattice_model(
                     blank_kb=False,
                     swap_kb=False,
                     kb_state=ep_state,
-                    sparse_leaves=leaves,
+                    sparse_overlay=ep_overlay,
                     disabled_channels=disabled_channels,
                 )
                 assert out_main.loss is not None
@@ -461,6 +462,7 @@ def train_nanolattice_model(
                         blank_kb=False,
                         swap_kb=True,
                         kb_state=ep_state,
+                        sparse_overlay=ep_overlay,
                         disabled_channels=disabled_channels,
                     )
                     assert out_swap.loss is not None
@@ -474,15 +476,18 @@ def train_nanolattice_model(
                     loss_total = loss_total + 0.15 * out_blank.loss
 
             (loss_total / float(accum)).backward()
-            if leaves:
-                step_leaves.extend(leaves)
             step_loss_sum += float(out_main.loss.detach().item())
 
         opt.clip_grad_norm_(1.0)
         opt.step()
-        if sparse_updater is not None and step_leaves:
-            sparse_updater.step_leaves(step_leaves, lr_scale=lr_scale)
         last_loss = step_loss_sum / float(accum)
+        if (step + 1) % max(1, steps // 5) == 0 or (step + 1) == steps:
+            elapsed_s = time.perf_counter() - t_start
+            print(
+                f"  [NanoLattice] step {step + 1}/{steps} | loss={last_loss:.4f} | "
+                f"{(elapsed_s * 1000.0) / (step + 1):.1f} ms/step",
+                flush=True,
+            )
 
     _sync_device(device)
     step_ms = ((time.perf_counter() - t_start) * 1000.0) / max(steps, 1)

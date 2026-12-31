@@ -27,6 +27,7 @@ from lattice_memory.core import (
     MultiOrderLatticeBank,
     MultiQueryLatticeProjector,
     SharedSimplexRouter,
+    SparseLatticeOverlay,
     SparseNodeRMSUpdater,
     build_binomial_table,
     combinatorial_rank,

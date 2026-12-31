@@ -33,6 +33,7 @@ from lattice_memory import (
     LatticeConfig,
     LatticeMemoryState,
     MultiQueryLatticeProjector,
+    SparseLatticeOverlay,
 )
 
 __all__ = [
@@ -175,6 +176,7 @@ class BaseBenchModel(nn.Module):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
         disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         raise NotImplementedError
@@ -195,6 +197,7 @@ class NoKBModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
         disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         logits = self.backbone(input_ids)
@@ -1202,6 +1205,7 @@ class NanoLatticeModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
         disabled_channels: Sequence[str] | None = None,
     ) -> tuple[KBInjectionPayload, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         bsz, seq_len, _ = h_mid.shape
@@ -1218,7 +1222,11 @@ class NanoLatticeModel(BaseBenchModel):
             multi_q = self.mq_projector(rms_norm(h_mid))  # (B, T, Q, key_dim)
             multi_q_out = multi_q
             bank = self.memory.retrieve_multi_query_bank(
-                multi_q, mode="rich", state=kb_state, sparse_leaves=sparse_leaves
+                multi_q,
+                mode="rich",
+                state=kb_state,
+                sparse_leaves=sparse_leaves,
+                sparse_overlay=sparse_overlay,
             )
             slots = bank.shared_payloads  # (B, T, Q*(L+P), value_dim)
             scores = bank.scores.float()  # (B, T, Q*(L+P))
@@ -1327,6 +1335,7 @@ class NanoLatticeModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        sparse_overlay: SparseLatticeOverlay | None = None,
         disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         aux_holder: list[torch.Tensor] = []
@@ -1341,6 +1350,7 @@ class NanoLatticeModel(BaseBenchModel):
                 swap_kb=swap_kb,
                 kb_state=kb_state,
                 sparse_leaves=sparse_leaves,
+                sparse_overlay=sparse_overlay,
                 disabled_channels=disabled_channels,
             )
             aux_holder.append(aux)
