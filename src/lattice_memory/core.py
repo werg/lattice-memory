@@ -862,7 +862,7 @@ class SharedSimplexRouter(nn.Module):
             return u / self._depths_f.view(*([1] * (steps.ndim - 2)), self.num_levels, 1)
 
     def diversity_and_balance_loss(self, walk_positions: torch.Tensor) -> torch.Tensor:
-        """Keep all P walks distinct per key and uniformly distributed across the shared DAG."""
+        """Keep all P walks distinct per key, spread across keys (anti-key-collapse), and globally balanced."""
         with _disable_autocast(walk_positions.device):
             if walk_positions.ndim >= 3 and walk_positions.shape[-2] == self.num_levels:
                 p_flat = walk_positions.float().reshape(-1, self.num_paths, self.num_levels, self.simplex_dim)
@@ -878,7 +878,18 @@ class SharedSimplexRouter(nn.Module):
                     )
                 else:
                     sep_loss = balance_loss.new_zeros(())
-                return balance_loss + 0.5 * sep_loss
+                # Cross-key walk separation: prevents constant key-independent walks from satisfying balance+sep!
+                n_keys = p_flat.shape[0]
+                if n_keys > 1:
+                    n_sub = min(n_keys, 64)
+                    p_dev = (p_flat[:n_sub] - uniform).reshape(n_sub, -1)
+                    k_norm = F.normalize(p_dev, dim=-1, eps=1e-6)
+                    k_gram = k_norm @ k_norm.transpose(0, 1)
+                    eye_k = torch.eye(n_sub, device=walk_positions.device, dtype=k_gram.dtype)
+                    key_sep_loss = ((k_gram * (1.0 - eye_k)) ** 2).sum() / float(n_sub * (n_sub - 1))
+                else:
+                    key_sep_loss = balance_loss.new_zeros(())
+                return balance_loss + 0.5 * sep_loss + 0.25 * key_sep_loss
 
             p_flat = walk_positions.float().reshape(-1, self.num_paths, self.simplex_dim)
             uniform = 1.0 / float(self.simplex_dim)
@@ -890,7 +901,17 @@ class SharedSimplexRouter(nn.Module):
                 sep_loss = ((gram * (1.0 - eye)) ** 2).sum(dim=(1, 2)).mean() / (self.num_paths * (self.num_paths - 1))
             else:
                 sep_loss = balance_loss.new_zeros(())
-            return balance_loss + 0.5 * sep_loss
+            n_keys = p_flat.shape[0]
+            if n_keys > 1:
+                n_sub = min(n_keys, 64)
+                p_dev = (p_flat[:n_sub] - uniform).reshape(n_sub, -1)
+                k_norm = F.normalize(p_dev, dim=-1, eps=1e-6)
+                k_gram = k_norm @ k_norm.transpose(0, 1)
+                eye_k = torch.eye(n_sub, device=walk_positions.device, dtype=k_gram.dtype)
+                key_sep_loss = ((k_gram * (1.0 - eye_k)) ** 2).sum() / float(n_sub * (n_sub - 1))
+            else:
+                key_sep_loss = balance_loss.new_zeros(())
+            return balance_loss + 0.5 * sep_loss + 0.25 * key_sep_loss
 
 
 class MultiQueryLatticeProjector(nn.Module):

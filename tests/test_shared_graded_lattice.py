@@ -1009,4 +1009,18 @@ def test_compression_all_dtypes_int4_mmap_and_config_preservation(
         obj.close_mmap()
 
 
+def test_router_diversity_and_balance_loss_penalizes_key_collapse() -> None:
+    """Constant key-independent walks must incur a strictly higher penalty than key-separated walks."""
+    torch.manual_seed(123)
+    cfg = LatticeConfig(key_dim=32, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4))
+    router = SharedSimplexRouter(cfg)
+    # Construct diverse keys vs identical collapsed walks (identical across all 16 keys!)
+    walks_diverse = router(F.normalize(torch.randn(16, 32), dim=-1))
+    walks_collapsed = walks_diverse[:1].expand(16, -1, -1, -1).contiguous()
+    loss_div = float(router.diversity_and_balance_loss(walks_diverse).item())
+    loss_col = float(router.diversity_and_balance_loss(walks_collapsed).item())
+    assert loss_col > loss_div + 0.15, f"Expected collapsed walks ({loss_col:.4f}) >> diverse ({loss_div:.4f})"
+
+
+
 
