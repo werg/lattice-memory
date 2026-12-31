@@ -1,22 +1,37 @@
 # lattice-memory
 
-Standalone, pure-PyTorch **Differentiable Lattice Memory** library shared across [Chunky](https://github.com/werg/chunky) and [NatLang](https://github.com/werg/natlang).
+Pure-PyTorch **Shared-Parameter Multi-Path Graded Lattice Memory** (`v4`).
 
 ## Architecture
 
-- **Hierarchical Simplex Lattice Core** (`lattice_memory.core`):
-  - Dyadic multi-scale Kuhn barycentric triangulation (no root smudging; `d = 1, 2, 4, ..., 128`).
-  - Matrix-free Jacobi-PCG with mixed-precision `bf16` cuSPARSE SpMM + `fp32` Krylov + `O(1)`-memory shared-across-heads `LatticePCGImplicitSolve` (`torch.compile(fullgraph=True)` / XLA-TPU static-shape ready).
-  - Precision-anchored continual learning (`alpha_d + existing_mass[node]`) with mass-only decay (never decaying stored values), precision-weighted diagonal-RLS online writes, unbounded lossless compact KV replay log, auto-compaction, and real delete/unlearn.
-  - Cumulative Matryoshka multi-scale readout (preserving head-group and coarse-to-fine separation while keeping every readout slot self-contained).
-  - Exact `0 -> 0` blank-memory and cross-head signature OOD abstention, overflow-to-slot injection, and strict `weights_only=True` serialization.
-- **Universal Opaque Merger** (`lattice_memory.merger`):
-  - Value- and scale-equivariant, strictly commutative `VCycleLatticeMerger` v2 (55K parameters, 229 KB) for merging opaque memories without raw logs, plus precision-anchored replay promotion when raw logs are available.
-- **Sparse Quantized Compression** (`lattice_memory.compression`):
-  - Graded per-depth quantization, energy-based pruning with parent absorption, exact byte accounting, and `.clm` serialization.
+- **True Graded Simplex Lattice ($\mathcal{L} = \mathbb{N}_0^k$, $d(x) = \sum_{i=1}^k x_i$):**
+  Polynomial layer growth $|\mathcal{L}_d| = \binom{d+k-1}{k-1} \propto d^{k-1}$ across wide dyadic depths
+  (default $k=4$, $\mathcal{D} = (8, 16, 32, 64, 128) \implies 165 \to 969 \to 6{,}545 \to 47{,}905 \to 366{,}145$ nodes).
+- **True Parameter Sharing & Path Superposition:**
+  A one-shot router maps each key $h \in \mathbb{R}^{d_k}$ to $P$ distinct points $p^{(1)}, \dots, p^{(P)}$ on the same $(k-1)$-simplex.
+  All $P$ paths read from and write into the **same shared lattice tables** (each node stores only `(mass, val_sum)` — no stored key vectors, no cosine checks, no per-head table duplication).
+- **Exact Kuhn Barycentric Triangulation (strict `fp32`):**
+  Every simplex point interpolates cleanly across its $k$ enclosing lattice vertices with smooth non-zero gradients and zero `bf16` coordinate rounding error.
+- **Single-Pass Top-Down Residual Writes:**
+  Coarse layers absorb shared structure; each finer dyadic depth receives the exact remaining residual in one static-shape `scatter_add` pass (works identically on TPU XLA, GPU, CPU, C++, and WASM — no Cholesky/PCG solver or separate TPU bucket codepath).
+- **Exact Blank-Memory Abstention & Gentle Decay:**
+  Each node gates by `mass / (mass + alpha)` (`mass == 0 -> exact 0.0`), with optional per-depth exponential staleness decay on finer layers.
+- **Exact Analytical Opaque Merging (`merge_memories` / `merge_many`):**
+  Exploits the lattice's algebraic parent-child coordinates ($x_c / d_{\text{child}}$ Kuhn-triangulated onto $d_{\text{parent}}$) to push coarse mass-weighted merge shifts down to finer levels analytically — zero neural merger, zero training, zero original keys.
+- **Sparse Compression & Portable Deltas:**
+  Energy-based pruning, `bf16`/`fp16`/`int8` quantization, `SparseDeltaLattice` extract/apply/subtract, and strict `weights_only=True` checkpoints.
 
-## Installation
+## Quickstart
 
-```bash
-pip install -e .
+```python
+import torch
+from lattice_memory import DifferentiableLatticeMemory, LatticeConfig, merge_memories
+
+cfg = LatticeConfig(key_dim=128, value_dim=1024, num_paths=8)
+mem = DifferentiableLatticeMemory(cfg)
+
+keys = torch.randn(64, 128)
+values = torch.randn(64, 1024)
+mem.write(keys, values)
+readout = mem.read(keys)  # readout.values: (64, 1024), readout.confidence: (64,)
 ```

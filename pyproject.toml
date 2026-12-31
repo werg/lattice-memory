@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lattice-memory"
-version = "0.1.0"
-description = "Differentiable Lattice Memory: precision-anchored multi-scale simplex-lattice KV memory, implicit-diff PCG, universal V-cycle opaque merging, and sparse quantization."
+version = "0.2.0"
+description = "Shared-Parameter Multi-Path Graded Lattice Memory: polynomial dyadic simplex lattice with path superposition, single-pass residual writes, analytical dyadic opaque merging, and sparse quantization."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
