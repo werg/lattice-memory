@@ -1,0 +1,1027 @@
+"""Complete 5-part iteration & showcase runner for ``werg/lattice-memory``.
+
+Usage examples:
+  # Default ~60-90s live GPU showcase (tiny 2026 NanoChat backbone + 4-channel NanoLattice)
+  python -m bench.run_showcase --preset tiny --device cuda --steps 300 --out-json /tmp/showcase.json
+
+  # Fast CPU smoke (~15s)
+  python -m bench.run_showcase --preset micro --device cpu --steps 60
+
+  # Scale external lattice memory to 1B+ parameters (735,454 nodes x 1536 dim in INT4 = ~565 MB!)
+  python -m bench.run_showcase --preset tiny --device cuda --mem-depths 2,3,4,5,6,7,8 \
+      --value-dim 1536 --mem-dtype int4 --steps 200
+
+  # Optional Real-Text LM mode (ClimbMix / FineWeb / WikiText plain text or .npy/.bin/.pt shard)
+  python -m bench.run_showcase --preset tiny --device cuda --text-file /path/to/shard.txt --steps 200
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import json
+import math
+from pathlib import Path
+import random
+import time
+from typing import Any, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from bench.baselines import (
+    BaseBenchModel,
+    EngramBaseline,
+    NanoLatticeModel,
+    NoKBModel,
+    ProductKeyBaseline,
+)
+from bench.nano_lm import (
+    PRESETS,
+    NanoLMConfig,
+    build_muon_adamw,
+    trapezoidal_lr_scale,
+)
+from bench.tasks import FactItem, MultiDomainBenchmark, TextShardBenchmark
+from lattice_memory import (
+    LatticeConfig,
+    SparseNodeRMSUpdater,
+    merge_mass_weighted,
+    merge_memories,
+)
+
+
+def _sync_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _autocast_ctx(device: torch.device, dtype: torch.dtype) -> Any:
+    if device.type == "cuda" and dtype in (torch.bfloat16, torch.float16):
+        return torch.amp.autocast(device_type="cuda", dtype=dtype)
+    return nullcontext()
+
+
+def _parse_depths(raw: str) -> tuple[int, ...]:
+    vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if not vals:
+        raise ValueError(f"Empty --mem-depths: {raw!r}")
+    return tuple(sorted(set(vals)))
+
+
+def _normalize_mem_dtype(raw: str) -> str:
+    m = {
+        "fp32": "float32",
+        "float32": "float32",
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "fp16": "float16",
+        "float16": "float16",
+        "int8": "int8",
+        "int4": "int4",
+    }
+    key = raw.strip().lower()
+    if key not in m:
+        raise ValueError(f"Unsupported --mem-dtype {raw!r}; choose from fp32, bf16, fp16, int8, int4")
+    return m[key]
+
+
+def _resolve_device(raw: str) -> torch.device:
+    if raw == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(raw)
+
+
+def _fmt_params(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}K"
+    return str(n)
+
+
+@torch.no_grad()
+def evaluate_queries(
+    model: BaseBenchModel,
+    bench: MultiDomainBenchmark,
+    facts: Sequence[FactItem],
+    *,
+    style: str,
+    device: torch.device,
+    batch_size: int = 64,
+    blank_kb: bool = False,
+    swap_kb: bool = False,
+    measure_latency: bool = False,
+) -> dict[str, float]:
+    """Evaluate answer-span factual NLL, token accuracy, exact-match answer accuracy, and latency."""
+    was_training = model.training
+    model.eval()
+    try:
+        inp_all, tgt_all = bench.encode_queries(facts, style=style, device=device)
+        total_loss = 0.0
+        total_toks = 0
+        correct_toks = 0
+        exact_hits = 0
+        total_seqs = inp_all.shape[0]
+        total_eval_tokens = int(inp_all.numel())
+
+        # Warmup pass for clean GPU latency timing
+        if measure_latency and total_seqs > 0:
+            _ = model(inp_all[: min(batch_size, total_seqs)], blank_kb=blank_kb, swap_kb=swap_kb)
+            _sync_device(device)
+
+        t0 = time.perf_counter()
+        amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+        for start in range(0, total_seqs, batch_size):
+            end = min(start + batch_size, total_seqs)
+            x = inp_all[start:end]
+            y = tgt_all[start:end]
+            with _autocast_ctx(device, amp_dt):
+                out = model(x, blank_kb=blank_kb, swap_kb=swap_kb)
+            logits = out.logits.float()
+            mask = y != -100
+            if bool(mask.any().item()):
+                ce = F.cross_entropy(logits[mask], y[mask], reduction="sum")
+                total_loss += float(ce.item())
+                preds = logits.argmax(dim=-1)
+                tok_ok = (preds == y) & mask
+                correct_toks += int(tok_ok.sum().item())
+                total_toks += int(mask.sum().item())
+                # Exact match across all answer tokens of each sequence
+                per_seq_ok = ((preds == y) | (~mask)).all(dim=-1)
+                exact_hits += int(per_seq_ok.sum().item())
+        _sync_device(device)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        nll = total_loss / max(total_toks, 1)
+        tok_acc = correct_toks / max(total_toks, 1)
+        em_acc = exact_hits / max(total_seqs, 1)
+        ms_per_tok = elapsed_ms / max(total_eval_tokens, 1)
+        return {
+            "nll": round(nll, 4),
+            "tok_acc": round(tok_acc, 4),
+            "exact_acc": round(em_acc, 4),
+            "ms_per_tok": round(ms_per_tok, 5),
+        }
+    finally:
+        if was_training:
+            model.train()
+
+
+def _key_alignment_loss(
+    multi_q: torch.Tensor,  # (B, T, Q, key_dim)
+    targets: torch.Tensor,  # (B, T)
+    write_keys: torch.Tensor,  # (B, key_dim) or (B, Q, key_dim)
+    *,
+    temperature: float = 0.08,
+) -> torch.Tensor:
+    """Dual-encoder InfoNCE + direct cosine pull aligning query read-keys tightly to source write-keys.
+
+    InfoNCE separates distinct entities (``cos_neg -> 0``) while the direct ``1 - cos`` pull drives
+    matched query/source keys to ``cos > 0.96`` so curved walks hit the exact fine-level nodes on
+    exact, paraphrased, and zero-retrain hot-swapped facts!
+    """
+    ans_mask = targets != -100  # (B, T)
+    if not bool(ans_mask.any().item()):
+        return write_keys.new_zeros(())
+    b_idx, t_idx = torch.nonzero(ans_mask, as_tuple=True)
+    m_f = ans_mask.float()
+    denom = m_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+
+    wk0 = write_keys[:, 0, :] if write_keys.ndim == 3 else write_keys  # (B, D)
+    wk = F.normalize(wk0.float(), dim=-1, eps=1e-6)  # (B, D)
+    q0_all = F.normalize(multi_q[:, :, 0, :].float(), dim=-1, eps=1e-6)  # (B, T, D)
+    q0_ans = q0_all[b_idx, t_idx]  # (M, D)
+
+    # 1. Symmetric InfoNCE for sharp cross-entity separation
+    loss_q2k = F.cross_entropy((q0_ans @ wk.T) / float(temperature), b_idx)
+    q0_pool = F.normalize((q0_all * m_f.unsqueeze(-1)).sum(dim=1) / denom, dim=-1, eps=1e-6)
+    labels = torch.arange(wk.shape[0], device=wk.device)
+    loss_k2q = F.cross_entropy(((q0_pool @ wk.T) / float(temperature)).T, labels)
+
+    # 2. Direct cosine pull driving matched cos(q0, wk) -> ~0.98+ (critical for d=5,6 vertex overlap!)
+    cos_pos = (q0_ans * wk[b_idx]).sum(dim=-1)
+    loss_pull = (1.0 - cos_pos).mean()
+
+    # 3. Soft neighborhood tether on auxiliary queries q_1..q_{Q-1} so they probe near the fact
+    aux_pull = wk.new_zeros(())
+    if multi_q.shape[2] > 1:
+        q_aux = F.normalize(multi_q[:, :, 1:, :].float(), dim=-1, eps=1e-6)[b_idx, t_idx]  # (M, Q-1, D)
+        aux_pull = (1.0 - (q_aux * wk[b_idx].unsqueeze(1)).sum(dim=-1)).mean()
+
+    return 0.5 * (loss_q2k + loss_k2q) + 2.5 * loss_pull + 0.15 * aux_pull
+
+
+def train_baseline_model(
+    model: BaseBenchModel,
+    bench: MultiDomainBenchmark,
+    *,
+    steps: int,
+    batch_size: int,
+    muon_lr: float,
+    adamw_lr: float,
+    device: torch.device,
+    seed: int,
+) -> dict[str, float]:
+    """Train NoKB / Engram / ProductKey fairly on source documents + training query-answer pairs."""
+    rng = random.Random(seed)
+    model.to(device)
+    model.train()
+    opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
+    amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    facts = bench.train_facts
+    n_facts = len(facts)
+
+    # Pre-encode source documents for fast LM sampling
+    all_doc_inp, all_doc_tgt = bench.encode_lm_documents(facts, device=device)
+
+    _sync_device(device)
+    t_start = time.perf_counter()
+    last_loss = 0.0
+    for step in range(steps):
+        opt.set_lr_scale(trapezoidal_lr_scale(step, steps))
+        idx = [rng.randrange(n_facts) for _ in range(batch_size)]
+        batch_facts = [facts[i] for i in idx]
+        q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
+        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+        d_inp = all_doc_inp[idx_t]
+        d_tgt = all_doc_tgt[idx_t]
+
+        opt.zero_grad()
+        with _autocast_ctx(device, amp_dt):
+            out_q = model(q_inp, q_tgt)
+            out_d = model(d_inp, d_tgt)
+            assert out_q.loss is not None and out_d.loss is not None
+            loss = out_q.loss + 0.35 * out_d.loss
+        loss.backward()
+        opt.clip_grad_norm_(1.0)
+        opt.step()
+        last_loss = float(out_q.loss.detach().item())
+
+    _sync_device(device)
+    step_ms = ((time.perf_counter() - t_start) * 1000.0) / max(steps, 1)
+    return {"final_train_loss": round(last_loss, 4), "step_ms": round(step_ms, 2)}
+
+
+def train_nanolattice_model(
+    model: NanoLatticeModel,
+    bench: MultiDomainBenchmark,
+    *,
+    steps: int,
+    batch_size: int,
+    muon_lr: float,
+    adamw_lr: float,
+    device: torch.device,
+    seed: int,
+    kb_dropout: float = 0.15,
+    empty_call_prob: float = 0.15,
+    swap_prob: float = 0.25,
+    swap_margin: float = 2.5,
+) -> dict[str, float]:
+    """Train NanoLattice with ALL KB bells & whistles (4 channels, KB dropout, fact_swap, blank abstention, Muon)."""
+    rng = random.Random(seed)
+    model.to(device)
+    model.train()
+    opt = build_muon_adamw(model, muon_lr=muon_lr, adamw_lr=adamw_lr, weight_decay=0.01)
+    amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    facts = bench.train_facts
+    n_facts = len(facts)
+
+    all_doc_ids, all_cue_pos, all_end_pos = bench.encode_documents(facts, device=device)
+    pad_id = bench.tokenizer.pad_id
+
+    # Large-scale mode (e.g. 1B+ params / mmap): avoid allocating full dense fp32 episodic tables!
+    large_scale_mode = (
+        model.memory.config.total_value_params() > 64_000_000
+        or bool(model.memory._mmap_tables)
+    )
+    if large_scale_mode:
+        model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
+        sparse_updater = SparseNodeRMSUpdater(model.memory, lr=2e-2, anchor_weight=0.0, capture_anchor=False)
+    else:
+        sparse_updater = None
+
+    _sync_device(device)
+    t_start = time.perf_counter()
+    last_loss = 0.0
+    distractor_n = min(32, max(0, n_facts - batch_size))
+
+    for step in range(steps):
+        opt.set_lr_scale(trapezoidal_lr_scale(step, steps))
+        # Sample unique batch facts so InfoNCE alignment & fact_swap always pair distinct entities
+        idx = rng.sample(range(n_facts), min(batch_size, n_facts))
+        batch_facts = [facts[i] for i in idx]
+        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+        b_doc_ids = all_doc_ids[idx_t]
+        b_cue = all_cue_pos[idx_t]
+        b_end = all_end_pos[idx_t]
+
+        q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
+
+        opt.zero_grad()
+        with _autocast_ctx(device, amp_dt):
+            if not large_scale_mode:
+                # Sample extra distractors from train_facts into the episodic lattice so routing stays sharp
+                if distractor_n > 0:
+                    idx_set = set(idx)
+                    pool = [j for j in range(n_facts) if j not in idx_set]
+                    d_idx = rng.sample(pool, min(distractor_n, len(pool)))
+                    d_t = torch.tensor(d_idx, dtype=torch.long, device=device)
+                    dist_ids, dist_cue, dist_end = all_doc_ids[d_t], all_cue_pos[d_t], all_end_pos[d_t]
+                else:
+                    dist_ids = dist_cue = dist_end = None
+
+                # Differentiable episodic lattice write from raw source documents
+                base_st = model.memory.blank_state(device=device, dtype=torch.float32)
+                if dist_ids is not None:
+                    with torch.no_grad():
+                        dk, dv = model.encode_source_kv(dist_ids, dist_cue, dist_end, pad_id=pad_id)
+                    base_st = model.memory.write_functional(dk, dv, state=base_st, differentiable=False)
+                w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
+                ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
+                leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
+            else:
+                if step > 0 and step % 40 == 0:
+                    model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
+                w_keys, _ = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
+                ep_state = None
+                leaves = []
+
+            out_main = model(
+                q_inp,
+                q_tgt,
+                kb_dropout=kb_dropout,
+                blank_kb=False,
+                swap_kb=False,
+                kb_state=ep_state,
+                sparse_leaves=leaves,
+            )
+            assert out_main.loss is not None
+            loss_total = out_main.loss + 0.05 * out_main.aux_loss
+
+            # Cross-key walk separation: prevents SharedSimplexRouter from ever collapsing distinct keys!
+            if not large_scale_mode and w_keys.shape[0] > 1:
+                wk_flat = w_keys.reshape(-1, model.lattice_config.key_dim)
+                w_walks = model.memory.router(wk_flat)  # (B, P, L, k)
+                w_vec = F.normalize(w_walks.reshape(w_walks.shape[0], -1), dim=-1, eps=1e-6)
+                gram_w = w_vec @ w_vec.T
+                eye_w = torch.eye(gram_w.shape[0], device=gram_w.device, dtype=gram_w.dtype)
+                loss_walk_sep = ((gram_w * (1.0 - eye_w)) ** 2).mean()
+                loss_total = loss_total + 0.50 * loss_walk_sep
+
+            # Dual-encoder write-key / read-key alignment (reuses multi_q -> zero extra backbone pass!)
+            multi_q_t = out_main.extras.get("multi_q")
+            if multi_q_t is not None:
+                loss_align = _key_alignment_loss(multi_q_t, q_tgt, w_keys)
+                loss_total = loss_total + 0.60 * loss_align
+
+            # Value-space self-supervised token preservation + anti-collapse uniformity
+            if not large_scale_mode and w_vals.shape[0] > 1:
+                loss_val_recon = model.value_span_recon_loss(w_vals, b_doc_ids, b_cue)
+                wv_base = w_vals[:, 0, :] if w_vals.ndim == 3 else w_vals
+                wv_u = F.normalize(wv_base.float(), dim=-1, eps=1e-6)
+                gram_v = wv_u @ wv_u.T
+                eye_v = torch.eye(gram_v.shape[0], device=gram_v.device, dtype=gram_v.dtype)
+                loss_val_div = ((gram_v - eye_v) ** 2).mean()
+                loss_total = loss_total + 0.50 * loss_val_recon + 0.15 * loss_val_div
+
+            # Counterfactual fact_swap margin loss (forces genuine content-specific memory reading!)
+            if swap_prob > 0.0 and rng.random() < swap_prob:
+                out_swap = model(q_inp, q_tgt, blank_kb=False, swap_kb=True, kb_state=ep_state)
+                assert out_swap.loss is not None
+                swap_margin_loss = F.relu(float(swap_margin) - (out_swap.loss - out_main.loss.detach()))
+                loss_total = loss_total + 0.25 * swap_margin_loss
+
+            # Blank-KB abstention training (empty_call_prob: keeps base LM well-calibrated at 0 -> 0!)
+            if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
+                out_blank = model(q_inp, q_tgt, blank_kb=True)
+                assert out_blank.loss is not None
+                loss_total = loss_total + 0.15 * out_blank.loss
+
+        loss_total.backward()
+        opt.clip_grad_norm_(1.0)
+        opt.step()
+        if sparse_updater is not None and leaves:
+            sparse_updater.step_leaves(leaves, lr_scale=trapezoidal_lr_scale(step, steps))
+        last_loss = float(out_main.loss.detach().item())
+
+    _sync_device(device)
+    step_ms = ((time.perf_counter() - t_start) * 1000.0) / max(steps, 1)
+    return {"final_train_loss": round(last_loss, 4), "step_ms": round(step_ms, 2)}
+
+
+def run_counterfactual_and_blank_check(
+    model: NanoLatticeModel,
+    bench: MultiDomainBenchmark,
+    facts: Sequence[FactItem],
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Part 3: Verify Matched vs Swapped vs Blank KB NLL + exact 0 -> 0 across all 4 channels."""
+    doc_ids, cue_pos, end_pos = bench.encode_documents(facts, device=device)
+    model.ingest_documents(doc_ids, cue_pos, end_pos, pad_id=bench.tokenizer.pad_id, clear_first=True)
+
+    matched = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device, blank_kb=False, swap_kb=False)
+    swapped = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device, blank_kb=False, swap_kb=True)
+    blank = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device, blank_kb=True, swap_kb=False)
+
+    # Exact bit-level 0 -> 0 check across all 4 injection channels on blank KB
+    model.eval()
+    with torch.no_grad():
+        sample_inp, _ = bench.encode_queries(facts[: min(8, len(facts))], style="exact", device=device)
+        out_blank = model(sample_inp, blank_kb=True)
+        out_raw_bb = model.backbone(sample_inp)
+        max_logit_diff = float((out_blank.logits.float() - out_raw_bb.float()).abs().max().item())
+        max_channel_delta = max(float(v.item()) for v in out_blank.extras.values()) if out_blank.extras else 0.0
+
+    return {
+        "matched": matched,
+        "swapped": swapped,
+        "blank": blank,
+        "fact_swap_gap": round(swapped["nll"] - matched["nll"], 4),
+        "base_gain": round(blank["nll"] - matched["nll"], 4),
+        "blank_max_channel_delta": max_channel_delta,
+        "blank_max_logit_diff": max_logit_diff,
+    }
+
+
+def run_seesaw_cycle(
+    model: NanoLatticeModel,
+    bench: MultiDomainBenchmark,
+    facts: Sequence[FactItem],
+    *,
+    device: torch.device,
+    phase1_steps: int = 24,
+    phase2_steps: int = 40,
+    seed: int = 123,
+) -> dict[str, Any]:
+    """Part 4: Full 2-Phase Data-Reproducible Seesaw Cycle (Phase 1 SparseNodeRMS -> Phase 2 Writer Catch-Up -> Wipe-Regen)."""
+    rng = random.Random(seed)
+    doc_ids, cue_pos, end_pos = bench.encode_documents(facts, device=device)
+    pad_id = bench.tokenizer.pad_id
+
+    # Snapshot source_writer before Phase 2 so showcase doesn't mutate it unexpectedly for Part 5
+    orig_writer_sd = {k: v.detach().cpu().clone() for k, v in model.source_writer.state_dict().items()}
+
+    # Build M_0 purely from raw source documents via write_two_pass
+    model.ingest_documents(doc_ids, cue_pos, end_pos, pad_id=pad_id, clear_first=True)
+    eval_m0 = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device)
+
+    # Save exact M_0 active values on a small probe to verify O(U) restore_anchor() rollback
+    with torch.no_grad():
+        probe_k, _ = model.encode_source_kv(doc_ids, cue_pos, end_pos, pad_id=pad_id, detach_backbone=True)
+        m0_readout = model.memory.read(probe_k).values.detach().clone()
+
+    # --- Phase 1: Working-set SparseNodeRMSUpdater (freeze backbone & channels!) ---
+    saved_req_grad = {n: p.requires_grad for n, p in model.named_parameters()}
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    updater = SparseNodeRMSUpdater(
+        model.memory,
+        lr=3e-2,
+        beta=0.95,
+        anchor_weight=0.02,
+        grad_clip=1.0,
+        capture_anchor=True,
+    )
+    adapt_inp, adapt_tgt = bench.encode_queries(facts, style="train_paraphrase", device=device)
+    b_sz = min(32, len(facts))
+    n_f = len(facts)
+    model.eval()
+    for _ in range(phase1_steps):
+        idx = rng.sample(range(n_f), b_sz)
+        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+        leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        out = model(adapt_inp[idx_t], adapt_tgt[idx_t], sparse_leaves=leaves)
+        assert out.loss is not None
+        out.loss.backward()
+        updater.step_leaves(leaves, preserve_blank_rows=True)
+
+    eval_m_star = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device)
+
+    # Capture M* multi-level targets on BOTH write-keys AND multi-query source-cue keys (100% data-only!)
+    from bench.nano_lm import rms_norm
+
+    with torch.no_grad():
+        h_cue, h_full = model.extract_source_spans(doc_ids, cue_pos, end_pos, pad_id=pad_id, detach_backbone=True)
+        h_cue = h_cue.detach()
+        h_full = h_full.detach()
+        cue_mq = model.mq_projector(rms_norm(h_cue).to(h_cue.dtype)).detach()  # (N, Q, key_dim)
+        probe_flat = probe_k.reshape(-1, probe_k.shape[-1])
+        cue_flat = cue_mq.reshape(-1, cue_mq.shape[-1])
+        eval_keys = torch.cat([probe_flat, cue_flat], dim=0)
+        m_star_ro = model.memory.read(eval_keys, return_details=True)
+        target_total = m_star_ro.values.detach().float().clone()
+        target_levels = [lv.detach().float().clone() for lv in m_star_ro.level_values]
+        m_star_probe = model.memory.read(probe_k).values.detach().float().clone()
+    m_star_snapshot = model.memory.clone_detached()
+
+    # Verify O(U) rollback via restore_anchor() -> exact restoration to M_0!
+    restored_rows = updater.restore_anchor()
+    with torch.no_grad():
+        rollback_ro = model.memory.read(probe_k).values.detach()
+        rollback_max_err = float((rollback_ro - m0_readout).abs().max().item())
+
+    # Restore M* reference memory
+    model.memory.load_memory_state(m_star_snapshot.current_state())
+
+    # --- Phase 2: Data-Only LatticeSourceWriter Multi-Level Catch-Up & Wipe-Regen ---
+    for p in model.source_writer.parameters():
+        p.requires_grad_(True)
+    writer_opt = torch.optim.AdamW(model.source_writer.parameters(), lr=8e-3, weight_decay=0.0)
+
+    large_scale_mode = (
+        model.memory.config.total_value_params() > 64_000_000
+        or bool(model.memory._mmap_tables)
+    )
+    model.source_writer.train()
+    for _ in range(phase2_steps):
+        writer_opt.zero_grad()
+        k_w, v_w = model.source_writer(h_cue, h_full, mq_projector=model.mq_projector)
+        # Keep write keys anchored to M*'s keys while distilling values to match M*'s full
+        # cumulative + per-level readouts across all Q+1 raw-source probe keys!
+        loss_key = F.mse_loss(k_w, probe_k.detach())
+        loss_val = F.mse_loss(v_w, m_star_probe)
+        if not large_scale_mode:
+            ro_sim, _ = model.memory.write_and_read(k_w, v_w, eval_keys.detach())
+            ro_probe = ro_sim.values[: probe_flat.shape[0]].float()
+            loss_probe = F.mse_loss(ro_probe, m_star_probe)
+            loss_ro = F.mse_loss(ro_sim.values.float(), target_total)
+            lvl_loss = sum(
+                F.mse_loss(lv.float(), tlv) for lv, tlv in zip(ro_sim.level_values, target_levels)
+            ) / max(len(target_levels), 1)
+            loss_w = 2.0 * loss_probe + loss_ro + 0.5 * lvl_loss + 0.5 * loss_val + 2.0 * loss_key
+        else:
+            loss_w = loss_val + 2.0 * loss_key
+        loss_w.backward()
+        torch.nn.utils.clip_grad_norm_(model.source_writer.parameters(), 1.0)
+        writer_opt.step()
+
+    # Wipe memory completely and regenerate purely from raw source documents via write_two_pass!
+    model.memory.clear()
+    model.ingest_documents(doc_ids, cue_pos, end_pos, pad_id=pad_id, clear_first=True)
+    eval_m_regen = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device)
+
+    with torch.no_grad():
+        regen_ro = model.memory.read(eval_keys).values.detach().float()
+        readout_cos = float(F.cosine_similarity(regen_ro, target_total, dim=-1).mean().item())
+
+    # Compute NLL gain retention ratio (clamped cleanly if M_0 already near floor)
+    gain_star = eval_m0["nll"] - eval_m_star["nll"]
+    gain_regen = eval_m0["nll"] - eval_m_regen["nll"]
+    nll_retention = (gain_regen / gain_star) if gain_star > 1e-4 else (1.0 if gain_regen >= -1e-4 else 0.0)
+
+    # Restore requires_grad flags and original source_writer weights
+    model.source_writer.load_state_dict(orig_writer_sd)
+    for n, p in model.named_parameters():
+        p.requires_grad_(saved_req_grad[n])
+
+    return {
+        "m0": eval_m0,
+        "m_star": eval_m_star,
+        "m_regen": eval_m_regen,
+        "nll_gain_phase1": round(gain_star, 4),
+        "nll_gain_regen": round(gain_regen, 4),
+        "nll_retention_ratio": round(nll_retention, 4),
+        "readout_cosine": round(readout_cos, 4),
+        "updater_state_kb": round(updater.state_bytes / 1024.0, 2),
+        "touched_nodes": updater.touched_node_count,
+        "rollback_restored_rows": restored_rows,
+        "rollback_max_err": rollback_max_err,
+    }
+
+
+def run_opaque_merge_demo(
+    model: NanoLatticeModel,
+    bench: MultiDomainBenchmark,
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Part 5: Independently build Expert A (Science) & Expert B (API) -> analytical DAG merge (zero replay!)."""
+    pad_id = bench.tokenizer.pad_id
+    doc_a, cue_a, end_a = bench.encode_documents(bench.expert_a_facts, device=device)
+    doc_b, cue_b, end_b = bench.encode_documents(bench.expert_b_facts, device=device)
+    joint_facts = bench.expert_a_facts + bench.expert_b_facts
+
+    # Build Expert A and Expert B independently from their own raw source texts
+    mem_a = model.memory.clone_detached(blank=True)
+    mem_b = model.memory.clone_detached(blank=True)
+    model.ingest_documents(doc_a, cue_a, end_a, pad_id=pad_id, clear_first=True, target_memory=mem_a)
+    model.ingest_documents(doc_b, cue_b, end_b, pad_id=pad_id, clear_first=True, target_memory=mem_b)
+
+    # Analytical DAG pushdown merge vs naive mass-weighted average (ZERO source replay!)
+    mem_pushdown = merge_memories(mem_a, mem_b, pushdown=True)
+    mem_naive = merge_mass_weighted(mem_a, mem_b)
+
+    # Readout fidelity vs original single experts
+    with torch.no_grad():
+        ka, _ = model.encode_source_kv(doc_a, cue_a, end_a, pad_id=pad_id, detach_backbone=True)
+        kb, _ = model.encode_source_kv(doc_b, cue_b, end_b, pad_id=pad_id, detach_backbone=True)
+        ref_a = mem_a.read(ka).values.float()
+        ref_b = mem_b.read(kb).values.float()
+        push_cos = 0.5 * (
+            float(F.cosine_similarity(mem_pushdown.read(ka).values.float(), ref_a, dim=-1).mean().item())
+            + float(F.cosine_similarity(mem_pushdown.read(kb).values.float(), ref_b, dim=-1).mean().item())
+        )
+        naive_cos = 0.5 * (
+            float(F.cosine_similarity(mem_naive.read(ka).values.float(), ref_a, dim=-1).mean().item())
+            + float(F.cosine_similarity(mem_naive.read(kb).values.float(), ref_b, dim=-1).mean().item())
+        )
+
+    def eval_with_mem(mem_obj: Any) -> dict[str, Any]:
+        orig_mem = model.memory
+        model.memory = mem_obj
+        try:
+            ea = evaluate_queries(model, bench, bench.expert_a_facts, style="paraphrase_eval", device=device)
+            eb = evaluate_queries(model, bench, bench.expert_b_facts, style="paraphrase_eval", device=device)
+            ej = evaluate_queries(model, bench, joint_facts, style="paraphrase_eval", device=device)
+            return {"domain_a": ea, "domain_b": eb, "joint": ej}
+        finally:
+            model.memory = orig_mem
+
+    return {
+        "expert_a_only": eval_with_mem(mem_a),
+        "expert_b_only": eval_with_mem(mem_b),
+        "naive_avg_merge": eval_with_mem(mem_naive),
+        "dag_pushdown_merge": eval_with_mem(mem_pushdown),
+        "readout_cosine_pushdown": round(push_cos, 4),
+        "readout_cosine_naive": round(naive_cos, 4),
+    }
+
+
+def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
+    """Task Suite B: Real-text causal chunk-level LM comparison across all 4 models."""
+    shard = TextShardBenchmark(args.text_file, seq_len=min(128, PRESETS[args.preset]["max_seq_len"]))  # type: ignore[arg-type]
+    preset_kw = dict(PRESETS[args.preset])
+    lm_cfg = NanoLMConfig(vocab_size=shard.vocab_size, **preset_kw)  # type: ignore[arg-type]
+    depths = _parse_depths(args.mem_depths)
+    mem_dtype = _normalize_mem_dtype(args.mem_dtype)
+
+    val_dim = args.value_dim if args.value_dim is not None else min(128, lm_cfg.n_embd)
+    key_dim = min(128, lm_cfg.n_embd)
+
+    models: dict[str, BaseBenchModel] = {
+        "NoKB": NoKBModel(lm_cfg),
+        "Engram": EngramBaseline(lm_cfg, table_size=4096, num_heads=4, ngram_dim=32),
+        "ProductKey": ProductKeyBaseline(lm_cfg, subkey_count=64, key_dim=key_dim, value_dim=val_dim, top_k=16),
+        "NanoLattice": NanoLatticeModel(
+            lm_cfg,
+            lattice_config=LatticeConfig(
+                key_dim=key_dim,
+                value_dim=val_dim,
+                simplex_dim=16,
+                num_paths=8,
+                dyadic_depths=depths,
+                dtype=mem_dtype,
+                seed=args.seed,
+            ),
+            num_queries=args.num_queries,
+            hyper_lora_rank=args.hyper_lora_rank,
+            seed=args.seed,
+        ),
+    }
+    if args.skip_baselines:
+        models = {"NanoLattice": models["NanoLattice"]}
+
+    amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    results: dict[str, Any] = {}
+    for name, m in models.items():
+        rng = random.Random(args.seed)
+        m.to(device)
+        m.train()
+        opt = build_muon_adamw(m, muon_lr=args.muon_lr, adamw_lr=args.lr)
+        t0 = time.perf_counter()
+        for step in range(args.steps):
+            opt.set_lr_scale(trapezoidal_lr_scale(step, args.steps))
+            prev_c, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
+            opt.zero_grad()
+            with _autocast_ctx(device, amp_dt):
+                if isinstance(m, NanoLatticeModel):
+                    h_prev = m.backbone.encode_hidden(prev_c)
+                    mid_i = prev_c.shape[1] // 2
+                    wk, wv = m.source_writer(h_prev[:, :mid_i].mean(dim=1), h_prev[:, mid_i:].mean(dim=1))
+                    ep_st = m.memory.write_functional(
+                        wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=True
+                    )
+                    out = m(inp, tgt, kb_dropout=0.1, kb_state=ep_st)
+                    assert out.loss is not None
+                    loss = out.loss + 0.05 * out.aux_loss
+                else:
+                    out = m(inp, tgt)
+                    assert out.loss is not None
+                    loss = out.loss
+            loss.backward()
+            opt.clip_grad_norm_(1.0)
+            opt.step()
+        _sync_device(device)
+        step_ms = ((time.perf_counter() - t0) * 1000.0) / max(args.steps, 1)
+
+        m.eval()
+        val_rng = random.Random(args.seed + 999)
+        val_losses: list[float] = []
+        with torch.no_grad():
+            for _ in range(16):
+                prev_c, inp, tgt = shard.sample_batch("val", args.batch_size, val_rng, device=device)
+                with _autocast_ctx(device, amp_dt):
+                    if isinstance(m, NanoLatticeModel):
+                        h_prev = m.backbone.encode_hidden(prev_c)
+                        mid_i = prev_c.shape[1] // 2
+                        wk, wv = m.source_writer(h_prev[:, :mid_i].mean(dim=1), h_prev[:, mid_i:].mean(dim=1))
+                        ep_st = m.memory.write_functional(
+                            wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=False
+                        )
+                        out = m(inp, tgt, kb_state=ep_st)
+                    else:
+                        out = m(inp, tgt)
+                assert out.loss is not None
+                val_losses.append(float(out.loss.item()))
+        val_nll = sum(val_losses) / max(len(val_losses), 1)
+        results[name] = {
+            "active_params": m.active_param_count(),
+            "stored_memory_params": m.stored_memory_param_count(),
+            "val_nll": round(val_nll, 4),
+            "val_ppl": round(math.exp(min(val_nll, 20.0)), 2),
+            "step_ms": round(step_ms, 2),
+        }
+    return {"mode": "text_shard", "text_file": str(args.text_file), "preset": args.preset, "results": results}
+
+
+def format_markdown_report(report: dict[str, Any]) -> str:
+    """Format the full 5-part showcase results into a clean, readable Markdown report."""
+    lines: list[str] = []
+    meta = report["meta"]
+    lines.append(f"# NanoLattice Showcase ({meta['preset']} | {meta['device']} | {meta['steps']} steps)")
+    lines.append(
+        f"Backbone: **2026 NanoChat leaderboard** (`n_layer={meta['n_layer']}`, `n_embd={meta['n_embd']}`, "
+        f"`relu2`, `resid_lambdas` + `x0_lambdas`, gated `value_embeds`, `window={meta['window_pattern']}`, "
+        f"Muon+AdamW) | Lattice: `depths={meta['mem_depths']}`, `value_dim={meta['value_dim']}`, "
+        f"`dtype={meta['mem_dtype']}`, `Q={meta['num_queries']}`, `HyperLoRA r={meta['hyper_lora_rank']}`"
+    )
+    lines.append("")
+
+    # Part 2: Head-to-Head Table
+    lines.append("## 1. Head-to-Head Comparison (Exact / Paraphrased / Zero-Retrain Hot-Swap)")
+    lines.append(
+        "| Model | Active Params | Stored Mem | Exact NLL (Acc) | Paraphrase NLL (Acc) | Hot-Swap NLL (Acc) | Step (ms) | Infer (ms/tok) |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for name, row in report["head_to_head"].items():
+        ex = row["exact"]
+        pa = row["paraphrase"]
+        hs = row["hotswap"]
+        lines.append(
+            f"| **{name}** | {_fmt_params(row['active_params'])} | {_fmt_params(row['stored_memory_params'])} | "
+            f"{ex['nll']:.3f} ({ex['exact_acc'] * 100:.1f}%) | "
+            f"{pa['nll']:.3f} ({pa['exact_acc'] * 100:.1f}%) | "
+            f"{hs['nll']:.3f} ({hs['exact_acc'] * 100:.1f}%) | "
+            f"{row['train']['step_ms']:.1f} | {pa['ms_per_tok']:.4f} |"
+        )
+    lines.append("")
+
+    # Part 3: Counterfactual & Blank Abstention
+    cf = report["counterfactual"]
+    lines.append("## 2. Counterfactual `fact_swap` & Blank-KB (`0 -> 0`) Verification")
+    lines.append(
+        f"- **Matched KB:** NLL `{cf['matched']['nll']:.4f}` (EM `{cf['matched']['exact_acc'] * 100:.1f}%`)\n"
+        f"- **Swapped KB (`fact_swap`):** NLL `{cf['swapped']['nll']:.4f}` (EM `{cf['swapped']['exact_acc'] * 100:.1f}%`) "
+        f"-> **`fact_swap_gap = +{cf['fact_swap_gap']:.4f}` nats**\n"
+        f"- **Blank KB (`0 -> 0`):** NLL `{cf['blank']['nll']:.4f}` (EM `{cf['blank']['exact_acc'] * 100:.1f}%`) "
+        f"-> **`base_gain = +{cf['base_gain']:.4f}` nats** | "
+        f"max channel delta `{cf['blank_max_channel_delta']:.2e}` | max logit diff vs bare backbone `{cf['blank_max_logit_diff']:.2e}`"
+    )
+    lines.append("")
+
+    # Part 4: 2-Phase Seesaw Cycle
+    ss = report["seesaw"]
+    lines.append("## 3. 2-Phase Data-Reproducible Seesaw Cycle (`SparseNodeRMSUpdater` -> `LatticeSourceWriter` Wipe-Regen)")
+    lines.append(
+        f"- **M_0 (raw text build):** NLL `{ss['m0']['nll']:.4f}` (EM `{ss['m0']['exact_acc'] * 100:.1f}%`)\n"
+        f"- **Phase 1 M* (`SparseNodeRMSUpdater`):** NLL `{ss['m_star']['nll']:.4f}` (EM `{ss['m_star']['exact_acc'] * 100:.1f}%`) "
+        f"| gain `{ss['nll_gain_phase1']:+.4f}` nats | optimizer state `{ss['updater_state_kb']:.1f} KB` | "
+        f"touched `{ss['touched_nodes']}` nodes | `O(U)` rollback max err `{ss['rollback_max_err']:.2e}`\n"
+        f"- **Phase 2 M_regen (wipe + `write_two_pass` from raw text):** NLL `{ss['m_regen']['nll']:.4f}` "
+        f"(EM `{ss['m_regen']['exact_acc'] * 100:.1f}%`) | **`nll_retention_ratio = {ss['nll_retention_ratio'] * 100:.1f}%`** "
+        f"| readout cosine `{ss['readout_cosine']:.4f}`"
+    )
+    lines.append("")
+
+    # Part 5: Opaque Multi-Expert Merge
+    mg = report["opaque_merge"]
+    lines.append("## 4. Opaque Multi-Expert Merge (Expert A Science + Expert B API, Zero Source Replay)")
+    lines.append("| Lattice | Domain A NLL (EM) | Domain B NLL (EM) | Joint A+B NLL (EM) |")
+    lines.append("|---|---:|---:|---:|")
+    for label, key in (
+        ("Expert A only (Science)", "expert_a_only"),
+        ("Expert B only (API)", "expert_b_only"),
+        ("Naive Avg Merge (`pushdown=False`)", "naive_avg_merge"),
+        ("**Analytical DAG Merge (`pushdown=True`)**", "dag_pushdown_merge"),
+    ):
+        r = mg[key]
+        lines.append(
+            f"| {label} | {r['domain_a']['nll']:.3f} ({r['domain_a']['exact_acc'] * 100:.1f}%) | "
+            f"{r['domain_b']['nll']:.3f} ({r['domain_b']['exact_acc'] * 100:.1f}%) | "
+            f"{r['joint']['nll']:.3f} ({r['joint']['exact_acc'] * 100:.1f}%) |"
+        )
+    lines.append(
+        f"\nReadout fidelity vs single experts: **DAG pushdown cosine `{mg['readout_cosine_pushdown']:.4f}`** "
+        f"vs naive average `{mg['readout_cosine_naive']:.4f}`."
+    )
+    return "\n".join(lines)
+
+
+def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute the full 5-part showcase (or Task Suite B text-shard LM mode)."""
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    device = _resolve_device(args.device)
+
+    if args.text_file:
+        report = run_text_shard_mode(args, device)
+        if args.out_json:
+            Path(args.out_json).write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+        return report
+
+    bench = MultiDomainBenchmark(
+        n_train_facts=args.n_train_facts,
+        n_hotswap_facts=args.n_hotswap_facts,
+        n_seesaw_facts=args.n_seesaw_facts,
+        n_expert_facts=args.n_expert_facts,
+        seed=args.seed,
+    )
+    preset_kw = dict(PRESETS[args.preset])
+    lm_cfg = NanoLMConfig(vocab_size=bench.vocab_size, **preset_kw)  # type: ignore[arg-type]
+    depths = _parse_depths(args.mem_depths)
+    mem_dtype = _normalize_mem_dtype(args.mem_dtype)
+    val_dim = args.value_dim if args.value_dim is not None else min(128, lm_cfg.n_embd)
+    key_dim = min(128, lm_cfg.n_embd)
+
+    lattice_cfg = LatticeConfig(
+        key_dim=key_dim,
+        value_dim=val_dim,
+        simplex_dim=16,
+        num_paths=8,
+        dyadic_depths=depths,
+        router_hidden_dim=min(512, max(256, lm_cfg.n_embd * 2)),
+        router_num_layers=2,
+        state_conditioned_router=True,
+        dtype=mem_dtype,
+        seed=args.seed,
+    )
+
+    # Size Engram & ProductKey tables cleanly to comparable multi-million external param capacity
+    models: dict[str, BaseBenchModel] = {}
+    if not args.skip_baselines:
+        models["NoKB"] = NoKBModel(lm_cfg)
+        models["Engram"] = EngramBaseline(lm_cfg, table_size=8192, num_heads=4, ngram_dim=64)
+        models["ProductKey"] = ProductKeyBaseline(lm_cfg, subkey_count=128, key_dim=key_dim, value_dim=val_dim, top_k=16)
+
+    nano_lattice = NanoLatticeModel(
+        lm_cfg,
+        lattice_config=lattice_cfg,
+        num_queries=args.num_queries,
+        num_kv_prefix_tokens=4,
+        hyper_lora_rank=args.hyper_lora_rank,
+        seed=args.seed,
+    )
+    models["NanoLattice"] = nano_lattice
+
+    head_to_head: dict[str, Any] = {}
+    train_doc_ids, train_cue, train_end = bench.encode_documents(bench.train_facts, device=device)
+    hs_doc_ids, hs_cue, hs_end = bench.encode_documents(bench.hotswap_facts, device=device)
+    eval_train_facts = bench.train_facts[: min(len(bench.train_facts), 512)]
+    pad_id = bench.tokenizer.pad_id
+
+    for name, model in models.items():
+        print(f"[bench] Training {name} ({_fmt_params(model.active_param_count())} active / {_fmt_params(model.stored_memory_param_count())} mem) ...", flush=True)
+        if isinstance(model, NanoLatticeModel):
+            train_stats = train_nanolattice_model(
+                model,
+                bench,
+                steps=args.steps,
+                batch_size=args.batch_size,
+                muon_lr=args.muon_lr,
+                adamw_lr=args.lr,
+                device=device,
+                seed=args.seed,
+            )
+            # Evaluate on full Train Fact Bank built purely from raw source documents via write_two_pass
+            model.ingest_documents(train_doc_ids, train_cue, train_end, pad_id=pad_id, clear_first=True)
+            exact_res = evaluate_queries(model, bench, eval_train_facts, style="exact", device=device)
+            para_res = evaluate_queries(
+                model, bench, eval_train_facts, style="paraphrase_eval", device=device, measure_latency=True
+            )
+            # Zero-retrain Hot-Swap: wipe lattice & load brand-new unseen facts with FROZEN weights!
+            model.ingest_documents(hs_doc_ids, hs_cue, hs_end, pad_id=pad_id, clear_first=True)
+            hs_res = evaluate_queries(model, bench, bench.hotswap_facts, style="paraphrase_eval", device=device)
+        else:
+            train_stats = train_baseline_model(
+                model,
+                bench,
+                steps=args.steps,
+                batch_size=args.batch_size,
+                muon_lr=args.muon_lr,
+                adamw_lr=args.lr,
+                device=device,
+                seed=args.seed,
+            )
+            exact_res = evaluate_queries(model, bench, eval_train_facts, style="exact", device=device)
+            para_res = evaluate_queries(
+                model, bench, eval_train_facts, style="paraphrase_eval", device=device, measure_latency=True
+            )
+            hs_res = evaluate_queries(model, bench, bench.hotswap_facts, style="paraphrase_eval", device=device)
+
+        head_to_head[name] = {
+            "active_params": model.active_param_count(),
+            "stored_memory_params": model.stored_memory_param_count(),
+            "train": train_stats,
+            "exact": exact_res,
+            "paraphrase": para_res,
+            "hotswap": hs_res,
+        }
+
+    print("[bench] Running Part 3: Counterfactual fact_swap & Blank-KB verification ...", flush=True)
+    cf_res = run_counterfactual_and_blank_check(nano_lattice, bench, eval_train_facts, device=device)
+
+    print("[bench] Running Part 4: 2-Phase Data-Reproducible Seesaw Cycle ...", flush=True)
+    seesaw_res = run_seesaw_cycle(
+        nano_lattice,
+        bench,
+        bench.seesaw_facts,
+        device=device,
+        phase1_steps=args.seesaw_phase1_steps,
+        phase2_steps=args.seesaw_phase2_steps,
+        seed=args.seed + 17,
+    )
+
+    print("[bench] Running Part 5: Opaque Multi-Expert Merge Demo ...", flush=True)
+    merge_res = run_opaque_merge_demo(nano_lattice, bench, device=device)
+
+    report: dict[str, Any] = {
+        "meta": {
+            "preset": args.preset,
+            "device": str(device),
+            "steps": args.steps,
+            "batch_size": args.batch_size,
+            "n_layer": lm_cfg.n_layer,
+            "n_embd": lm_cfg.n_embd,
+            "window_pattern": lm_cfg.window_pattern,
+            "mem_depths": list(depths),
+            "value_dim": val_dim,
+            "mem_dtype": mem_dtype,
+            "num_queries": args.num_queries,
+            "hyper_lora_rank": args.hyper_lora_rank,
+            "seed": args.seed,
+        },
+        "head_to_head": head_to_head,
+        "counterfactual": cf_res,
+        "seesaw": seesaw_res,
+        "opaque_merge": merge_res,
+    }
+
+    md = format_markdown_report(report)
+    print("\n" + md + "\n", flush=True)
+    if args.out_json:
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"[bench] Wrote JSON report to {out_p}", flush=True)
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="5-Part NanoChat + Lattice Memory Showcase & Iteration Bench")
+    ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="tiny")
+    ap.add_argument("--device", default="auto", help="cuda | cpu | auto")
+    ap.add_argument("--steps", type=int, default=350)
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--muon-lr", type=float, default=2e-2)
+    ap.add_argument("--lr", type=float, default=3e-3, help="AdamW base LR")
+    ap.add_argument("--mem-dtype", default="bf16", help="fp32 | bf16 | fp16 | int8 | int4")
+    ap.add_argument("--mem-depths", default="2,3,4,5,6,7", help="Comma-separated consecutive DAG depths (e.g. 2,3,4,5,6,7,8)")
+    ap.add_argument("--value-dim", type=int, default=None, help="Lattice value_dim (default: min(128, n_embd); up to 1024+ for 1B+ params)")
+    ap.add_argument("--num-queries", type=int, default=4)
+    ap.add_argument("--hyper-lora-rank", type=int, default=16)
+    ap.add_argument("--n-train-facts", type=int, default=1280)
+    ap.add_argument("--n-hotswap-facts", type=int, default=192)
+    ap.add_argument("--n-seesaw-facts", type=int, default=96)
+    ap.add_argument("--n-expert-facts", type=int, default=192)
+    ap.add_argument("--seesaw-phase1-steps", type=int, default=24)
+    ap.add_argument("--seesaw-phase2-steps", type=int, default=60)
+    ap.add_argument("--text-file", default=None, help="Optional plain-text / .npy / .bin / .pt shard for Task Suite B real-text LM mode")
+    ap.add_argument("--skip-baselines", action="store_true", help="Skip NoKB/Engram/ProductKey for fast NanoLattice iteration")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out-json", default=None, help="Optional path to write machine-readable JSON results")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    run_showcase(args)
+
+
+if __name__ == "__main__":
+    main()

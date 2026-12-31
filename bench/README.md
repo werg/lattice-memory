@@ -1,0 +1,73 @@
+# NanoLattice Showcase & Iteration Bench (`bench/`)
+
+A clean, self-contained, hackable **NanoChat-inspired showcase and iteration bench** for `werg/lattice-memory`.
+
+Every comparison arm shares the **exact same 2026 `karpathy/nanochat` leaderboard backbone** (`bench/nano_lm.py`):
+- Per-layer `resid_lambdas` (init `1.0`) and `x0_lambdas` (init `0.1`) blending `x0` into every layer (own AdamW param group),
+- Alternating-layer gated `value_embeds` (`2 * sigmoid(ve_gate(x)) * ve`),
+- Parameter-free `rms_norm`, QK-Norm, RoPE, GQA, alternating sliding-window / global causal attention (`SSSL`, last layer always global),
+- ReLU² MLP (`F.relu(x).square()`), untied `wte` / `lm_head`, zero-init `c_proj` / `lm_head`, logit softcap `15 * tanh(logits / 15)`,
+- **Muon** (quintic Newton-Schulz orthogonalized momentum) on 2D hidden matrices + **AdamW** on embeddings, `lm_head`, `value_embeds`, `resid_lambdas`/`x0_lambdas`, and KB/router projections, with trapezoidal warmup + linear warmdown.
+
+## Module Layout
+
+- [`bench/nano_lm.py`](nano_lm.py) — 2026 NanoChat tiny Transformer backbone (`micro`, `tiny`, `small`, `nanochat-small`), 4-channel KB injection hooks, and `MuonAdamW`.
+- [`bench/baselines.py`](baselines.py) — Head-to-head comparison arms on the exact same backbone:
+  - `NoKBModel`: Dense 2026 NanoChat baseline.
+  - `EngramBaseline`: DeepSeek Conditional Memory style O(1) multi-head hashed bigram + trigram table lookup with context-aware sigmoid gating + causal depthwise conv1d.
+  - `ProductKeyBaseline`: Meta FAIR Memory Layers at Scale style flat 2-factor (`sqrt(C) x sqrt(C)`) product-key top-k lookup with SwiGLU-gated value sum.
+  - `NanoLatticeModel`: Full `werg/lattice-memory` (`DifferentiableLatticeMemory`, `k=16` consecutive DAG, state-conditioned residual `SharedSimplexRouter`, `Q=4` `MultiQueryLatticeProjector`, rich `Q * (L + P)` slots, all 4 injection channels with note-count sink normalization, plus trainable `LatticeSourceWriter` MLP).
+- [`bench/tasks.py`](tasks.py) — Multi-domain offline benchmark (Domain A Science, Domain B API Specs, Domain C 2-Hop Relations) with strict train/eval paraphrase separation + unseen Hot-Swap, Seesaw, and Expert A/B splits, plus `TextShardBenchmark` for real-text LM shards.
+- [`bench/run_showcase.py`](run_showcase.py) — Complete 5-part runner outputting Markdown tables and `--out-json`.
+
+## Quick Start
+
+### 1. Live GPU Showcase (~2 Minutes on GB10, All 5 Parts)
+
+```bash
+python -m bench.run_showcase \
+  --preset tiny \
+  --device cuda \
+  --steps 350 \
+  --out-json /tmp/nanolattice_showcase.json
+```
+
+### 2. Fast CPU Smoke (~15s)
+
+```bash
+python -m bench.run_showcase --preset micro --device cpu --steps 60
+```
+
+### 3. Scale External Lattice Memory to `1B+` Parameters
+
+Because `DifferentiableLatticeMemory` stores contiguous exact dense tables (`bf16`/`int8`/`int4`) with zero hashing and supports `SparseNodeRMSUpdater` working-set updates, you can scale external stored memory beyond **1.1B parameters** (`735,454` nodes × `1536` dim = `1.13B` params, **~565 MB in INT4!**) directly from the CLI:
+
+```bash
+python -m bench.run_showcase \
+  --preset tiny \
+  --device cuda \
+  --mem-depths 2,3,4,5,6,7,8 \
+  --value-dim 1536 \
+  --mem-dtype int4 \
+  --steps 200 \
+  --skip-baselines
+```
+
+### 4. Real-Text LM Mode (NVIDIA ClimbMix / FineWeb / WikiText Shards)
+
+Pass `--text-file` with any plain-text file (`.txt`) or pre-tokenized shard (`.npy`, `.bin` `uint16`, or `.pt` — including NVIDIA ClimbMix or FineWeb token shards exported by `nanochat` / `modded-nanogpt`) for strictly causal chunk-level KB LM perplexity comparison across all 4 arms:
+
+```bash
+python -m bench.run_showcase \
+  --preset tiny \
+  --device cuda \
+  --text-file /path/to/climbmix_or_fineweb_shard.bin \
+  --steps 300 \
+  --out-json /tmp/nanolattice_lm.json
+```
+
+## Iterating Quickly on KB Architectures
+
+- Use `--skip-baselines` to iterate on `NanoLattice` alone in ~20 seconds.
+- Tune `--num-queries` (`Q=1..8`), `--hyper-lora-rank` (`16..32`), `--mem-depths`, `--value-dim`, and `--mem-dtype` (`fp32|bf16|fp16|int8|int4`) from the command line while holding the 2026 NanoChat backbone and evaluation splits fixed.
+- Run the unit test suite (`tests/test_bench_showcase.py`) to verify all 4 injection channel gradients, `0 -> 0` blank abstention, `fact_swap` sensitivity, Seesaw `O(U)` rollback + regeneration, and Opaque DAG Merge invariants after any edit.
