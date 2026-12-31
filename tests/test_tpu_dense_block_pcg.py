@@ -555,3 +555,86 @@ def test_sparse_matvec_w_by_spans_arbitrary_and_chunked_autograd(
         assert torch.allclose(vec_b_tpu, ref_b, atol=1e-5, rtol=1e-4)
 
 
+def test_dense_block_system_and_implicit_solve_stay_fp32_under_bf16_autocast() -> None:
+    """Gram assembly (`a_blk_f32`), PCG, Cholesky, and implicit backward must stay FP32 under bf16 autocast."""
+    torch.manual_seed(17)
+    b_solve, nh, n_sup, blk_nodes, n_cols, m_dim = 2, 4, 20, 32, 4, 16
+    num_blocks = b_solve * nh
+    total_nodes = num_blocks * blk_nodes
+    local_idx = torch.randint(0, blk_nodes, (nh, n_sup, n_cols))
+    bh_off = torch.arange(num_blocks, dtype=torch.long).view(b_solve, nh, 1, 1) * blk_nodes
+    indices = (local_idx.unsqueeze(0).expand(b_solve, nh, n_sup, n_cols) + bh_off).reshape(
+        num_blocks * n_sup, n_cols
+    )
+    w_head = torch.softmax(torch.randn(nh, n_sup, n_cols), dim=-1)
+    weights = (
+        w_head.unsqueeze(0).expand(b_solve, nh, n_sup, n_cols).reshape(num_blocks * n_sup, n_cols)
+    )
+    omegas = (torch.rand(b_solve, n_sup) > 0.2).float().unsqueeze(1).expand(b_solve, nh, n_sup).reshape(-1)
+    alphas = torch.full((total_nodes,), 1e-3, dtype=torch.float32)
+    targets = torch.randn(b_solve * n_sup, m_dim, dtype=torch.float32)
+    g_out = torch.randn(total_nodes, m_dim, dtype=torch.float32)
+
+    # Reference without autocast (PCG mode)
+    sys_ref = lmc.build_dense_block_system(
+        indices,
+        weights,
+        omegas,
+        alphas,
+        total_nodes,
+        num_blocks,
+        num_heads=nh,
+        spmm_dtype=torch.float32,
+        w_shared_across_b=True,
+        use_cholesky=False,
+        materialize_wt_om=False,
+    )
+    assert sys_ref.mode == "pcg"
+    assert sys_ref.a_blk_f32 is not None and sys_ref.a_blk_f32.dtype == torch.float32
+
+    w_ref = weights.clone().requires_grad_(True)
+    v_ref = targets.clone().requires_grad_(True)
+    m_ref = lmc.LatticePCGImplicitSolve.apply(
+        indices, w_ref, v_ref, alphas, omegas, total_nodes, 16, 0.0, num_blocks, nh,
+        None, None, None, None, sys_ref, True,
+    )
+    assert isinstance(m_ref, torch.Tensor)
+    (m_ref * g_out).sum().backward()
+
+    # Under bf16 autocast: a_blk_f32 must remain strictly float32 and match reference!
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        sys_ac = lmc.build_dense_block_system(
+            indices,
+            weights,
+            omegas,
+            alphas,
+            total_nodes,
+            num_blocks,
+            num_heads=nh,
+            spmm_dtype=torch.float32,
+            w_shared_across_b=True,
+            use_cholesky=False,
+            materialize_wt_om=False,
+        )
+        assert sys_ac.a_blk_f32 is not None and sys_ac.a_blk_f32.dtype == torch.float32
+        assert sys_ac.diag_wt_om_w is not None and sys_ac.diag_wt_om_w.dtype == torch.float32
+        assert torch.allclose(sys_ac.a_blk_f32, sys_ref.a_blk_f32, atol=1e-6, rtol=1e-5)
+
+        w_ac = weights.clone().requires_grad_(True)
+        v_ac = targets.clone().requires_grad_(True)
+        m_ac = lmc.LatticePCGImplicitSolve.apply(
+            indices, w_ac, v_ac, alphas, omegas, total_nodes, 16, 0.0, num_blocks, nh,
+            None, None, None, None, sys_ac, True,
+        )
+        assert isinstance(m_ac, torch.Tensor)
+        loss_ac = (m_ac.float() * g_out).sum()
+        loss_ac.backward()
+
+    assert torch.allclose(m_ac.float(), m_ref.float(), atol=1e-5, rtol=1e-4)
+    assert w_ac.grad is not None and w_ref.grad is not None
+    assert v_ac.grad is not None and v_ref.grad is not None
+    assert torch.allclose(w_ac.grad.float(), w_ref.grad.float(), atol=1e-5, rtol=1e-4)
+    assert torch.allclose(v_ac.grad.float(), v_ref.grad.float(), atol=1e-5, rtol=1e-4)
+
+
+

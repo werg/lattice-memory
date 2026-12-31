@@ -26,6 +26,7 @@ import os
 import uuid
 import warnings
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1457,6 +1458,14 @@ def _is_tpu_or_xla(device: torch.device) -> bool:
     return device.type in ("xla", "tpu")
 
 
+def _disable_autocast(device: torch.device) -> Any:
+    """Disable ambient AMP autocast so Gram matrices, Cholesky, and PCG stay strictly FP32/FP64."""
+    dt = device.type
+    if dt in ("cuda", "cpu", "tpu", "xla", "mps", "hpu", "xpu"):
+        return torch.amp.autocast(device_type=dt, enabled=False)
+    return nullcontext()
+
+
 def _unique_1d_safe(
     x: torch.Tensor, *, sorted: bool = True, return_inverse: bool = False
 ) -> Any:
@@ -1647,67 +1656,68 @@ def _build_dense_block_system(
     shared = bool(w_shared_across_b and n_blk % nh == 0)
     b_solve = n_blk // nh if shared else 1
 
-    if shared:
-        local_idx = indices[: nh * n_sup].view(nh, n_sup, n_cols) % blk_nodes
-        w_blk_f = torch.zeros((nh, n_sup, blk_nodes), device=dev, dtype=work_dtype)
-        w_blk_f.scatter_add_(
-            -1, local_idx, weights[: nh * n_sup].to(work_dtype).view(nh, n_sup, n_cols)
-        )
-    else:
-        local_idx = indices.view(n_blk, n_sup, n_cols) % blk_nodes
-        w_blk_f = torch.zeros((n_blk, n_sup, blk_nodes), device=dev, dtype=work_dtype)
-        w_blk_f.scatter_add_(-1, local_idx, weights.to(work_dtype).view(n_blk, n_sup, n_cols))
-
-    wt_om_dt: torch.Tensor | None = None
-    a_blk_f: torch.Tensor | None = None
-    diag_wt_om_w: torch.Tensor | None = None
-
-    if compute_gram or materialize_wt_om:
-        om_blk = omegas.to(work_dtype).view(n_blk, n_sup, 1)
-        if shared and b_solve > 1:
-            om_4d = om_blk.view(b_solve, nh, n_sup, 1)
-            if compute_gram:
-                if b_solve * nh * n_sup * blk_nodes <= 32_000_000:
-                    wt_om_4d = (w_blk_f.unsqueeze(0) * om_4d).transpose(-1, -2)
-                    a_blk_f = torch.matmul(wt_om_4d, w_blk_f.unsqueeze(0)).reshape(
-                        n_blk, blk_nodes, blk_nodes
-                    )
-                    if materialize_wt_om:
-                        wt_om_dt = wt_om_4d.reshape(n_blk, blk_nodes, n_sup).to(spmm_dtype)
-                    del wt_om_4d
-                else:
-                    a_parts: list[torch.Tensor] = []
-                    wt_parts: list[torch.Tensor] = []
-                    for b_i in range(b_solve):
-                        wt_om_i = (w_blk_f * om_4d[b_i]).transpose(-1, -2)
-                        a_parts.append(torch.bmm(wt_om_i, w_blk_f))
-                        if materialize_wt_om:
-                            wt_parts.append(wt_om_i.to(spmm_dtype))
-                        del wt_om_i
-                    a_blk_f = torch.cat(a_parts, dim=0)
-                    if materialize_wt_om:
-                        wt_om_dt = torch.cat(wt_parts, dim=0)
-            elif materialize_wt_om:
-                wt_om_dt = (
-                    (w_blk_f.unsqueeze(0) * om_4d)
-                    .transpose(-1, -2)
-                    .reshape(n_blk, blk_nodes, n_sup)
-                    .to(spmm_dtype)
-                )
+    with _disable_autocast(dev):
+        if shared:
+            local_idx = indices[: nh * n_sup].view(nh, n_sup, n_cols) % blk_nodes
+            w_blk_f = torch.zeros((nh, n_sup, blk_nodes), device=dev, dtype=work_dtype)
+            w_blk_f.scatter_add_(
+                -1, local_idx, weights[: nh * n_sup].to(work_dtype).view(nh, n_sup, n_cols)
+            )
         else:
-            wt_om_f = (w_blk_f * om_blk).transpose(-1, -2)
-            if compute_gram:
-                a_blk_f = torch.bmm(wt_om_f, w_blk_f)
-            if materialize_wt_om:
-                wt_om_dt = wt_om_f.to(spmm_dtype)
-            del wt_om_f
-        del om_blk
+            local_idx = indices.view(n_blk, n_sup, n_cols) % blk_nodes
+            w_blk_f = torch.zeros((n_blk, n_sup, blk_nodes), device=dev, dtype=work_dtype)
+            w_blk_f.scatter_add_(-1, local_idx, weights.to(work_dtype).view(n_blk, n_sup, n_cols))
 
-        if a_blk_f is not None:
-            a_blk_f = 0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))
-            diag_wt_om_w = a_blk_f.diagonal(dim1=-2, dim2=-1).reshape(num_nodes).clone()
+        wt_om_dt: torch.Tensor | None = None
+        a_blk_f: torch.Tensor | None = None
+        diag_wt_om_w: torch.Tensor | None = None
 
-    w_blk_dt = w_blk_f if w_blk_f.dtype == spmm_dtype else w_blk_f.to(spmm_dtype)
+        if compute_gram or materialize_wt_om:
+            om_blk = omegas.to(work_dtype).view(n_blk, n_sup, 1)
+            if shared and b_solve > 1:
+                om_4d = om_blk.view(b_solve, nh, n_sup, 1)
+                if compute_gram:
+                    if b_solve * nh * n_sup * blk_nodes <= 32_000_000:
+                        wt_om_4d = (w_blk_f.unsqueeze(0) * om_4d).transpose(-1, -2)
+                        a_blk_f = torch.matmul(wt_om_4d, w_blk_f.unsqueeze(0)).reshape(
+                            n_blk, blk_nodes, blk_nodes
+                        )
+                        if materialize_wt_om:
+                            wt_om_dt = wt_om_4d.reshape(n_blk, blk_nodes, n_sup).to(spmm_dtype)
+                        del wt_om_4d
+                    else:
+                        a_parts: list[torch.Tensor] = []
+                        wt_parts: list[torch.Tensor] = []
+                        for b_i in range(b_solve):
+                            wt_om_i = (w_blk_f * om_4d[b_i]).transpose(-1, -2)
+                            a_parts.append(torch.bmm(wt_om_i, w_blk_f))
+                            if materialize_wt_om:
+                                wt_parts.append(wt_om_i.to(spmm_dtype))
+                            del wt_om_i
+                        a_blk_f = torch.cat(a_parts, dim=0)
+                        if materialize_wt_om:
+                            wt_om_dt = torch.cat(wt_parts, dim=0)
+                elif materialize_wt_om:
+                    wt_om_dt = (
+                        (w_blk_f.unsqueeze(0) * om_4d)
+                        .transpose(-1, -2)
+                        .reshape(n_blk, blk_nodes, n_sup)
+                        .to(spmm_dtype)
+                    )
+            else:
+                wt_om_f = (w_blk_f * om_blk).transpose(-1, -2)
+                if compute_gram:
+                    a_blk_f = torch.bmm(wt_om_f, w_blk_f)
+                if materialize_wt_om:
+                    wt_om_dt = wt_om_f.to(spmm_dtype)
+                del wt_om_f
+            del om_blk
+
+            if a_blk_f is not None:
+                a_blk_f = (0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))).to(work_dtype)
+                diag_wt_om_w = a_blk_f.diagonal(dim1=-2, dim2=-1).reshape(num_nodes).clone()
+
+        w_blk_dt = w_blk_f if w_blk_f.dtype == spmm_dtype else w_blk_f.to(spmm_dtype)
     return local_idx, w_blk_dt, wt_om_dt, a_blk_f, diag_wt_om_w
 
 
@@ -1750,35 +1760,36 @@ def build_dense_block_system(
     mode = _select_dense_regime(blk_nodes, n_sup, use_cholesky=use_cholesky, device=weights.device)
 
     if mode == "cholesky_dual":
-        local_idx, w_blk_dt, wt_om_dt, _, _ = _build_dense_block_system(
-            indices,
-            weights.to(work_dtype),
-            omegas.to(work_dtype),
-            num_nodes,
-            n_blk,
-            spmm_dtype=eff_spmm_dt,
-            num_heads=nh,
-            w_shared_across_b=shared,
-            compute_gram=False,
-            materialize_wt_om=materialize_wt_om,
-        )
-        w_f = w_blk_dt.to(work_dtype)
-        inv_alpha = 1.0 / alphas.to(work_dtype).view(n_blk, 1, blk_nodes).clamp_min(1e-12)
-        sqrt_om = omegas.to(work_dtype).view(n_blk, n_sup, 1).clamp_min(0.0).sqrt()
-        if shared and b_solve > 1:
-            w_exp = w_f.unsqueeze(0).expand(b_solve, nh, n_sup, blk_nodes).reshape(
-                n_blk, n_sup, blk_nodes
+        with _disable_autocast(weights.device):
+            local_idx, w_blk_dt, wt_om_dt, _, _ = _build_dense_block_system(
+                indices,
+                weights.to(work_dtype),
+                omegas.to(work_dtype),
+                num_nodes,
+                n_blk,
+                spmm_dtype=eff_spmm_dt,
+                num_heads=nh,
+                w_shared_across_b=shared,
+                compute_gram=False,
+                materialize_wt_om=materialize_wt_om,
             )
-        else:
-            w_exp = w_f
-        s_mat = w_exp * sqrt_om  # (n_blk, n_sup, blk_nodes)
-        s_scaled = s_mat * inv_alpha
-        g_dual = torch.bmm(s_scaled, s_mat.transpose(-1, -2))  # (n_blk, n_sup, n_sup)
-        del s_mat, s_scaled
-        g_dual = 0.5 * (g_dual + g_dual.transpose(-1, -2))
-        g_dual.diagonal(dim1=-2, dim2=-1).add_(1.0)
-        l_dual = _safe_cholesky(g_dual)
-        del g_dual
+            w_f = w_blk_dt.to(work_dtype)
+            inv_alpha = 1.0 / alphas.to(work_dtype).view(n_blk, 1, blk_nodes).clamp_min(1e-12)
+            sqrt_om = omegas.to(work_dtype).view(n_blk, n_sup, 1).clamp_min(0.0).sqrt()
+            if shared and b_solve > 1:
+                w_exp = w_f.unsqueeze(0).expand(b_solve, nh, n_sup, blk_nodes).reshape(
+                    n_blk, n_sup, blk_nodes
+                )
+            else:
+                w_exp = w_f
+            s_mat = w_exp * sqrt_om  # (n_blk, n_sup, blk_nodes)
+            s_scaled = s_mat * inv_alpha
+            g_dual = torch.bmm(s_scaled, s_mat.transpose(-1, -2))  # (n_blk, n_sup, n_sup)
+            del s_mat, s_scaled
+            g_dual = (0.5 * (g_dual + g_dual.transpose(-1, -2))).to(work_dtype)
+            g_dual.diagonal(dim1=-2, dim2=-1).add_(1.0)
+            l_dual = _safe_cholesky(g_dual)
+            del g_dual
         return DenseBlockSystem(
             mode="cholesky_dual",
             w_blk=w_blk_dt,
@@ -1808,10 +1819,11 @@ def build_dense_block_system(
     assert a_blk_f is not None
 
     if mode == "cholesky_primal":
-        a_reg = a_blk_f.clone()
-        a_reg.diagonal(dim1=-2, dim2=-1).add_(alphas.to(work_dtype).view(n_blk, blk_nodes))
-        l_primal = _safe_cholesky(a_reg)
-        del a_reg
+        with _disable_autocast(weights.device):
+            a_reg = a_blk_f.clone()
+            a_reg.diagonal(dim1=-2, dim2=-1).add_(alphas.to(work_dtype).view(n_blk, blk_nodes))
+            l_primal = _safe_cholesky(a_reg)
+            del a_reg
         return DenseBlockSystem(
             mode="cholesky_primal",
             w_blk=w_blk_dt,
@@ -1865,26 +1877,28 @@ def solve_dense_block_rhs(
     b_w = rhs.to(work_dtype)
 
     if sys.mode == "cholesky_primal" and sys.cholesky_L is not None:
-        l_chol = sys.cholesky_L.to(work_dtype)
-        sol = torch.cholesky_solve(b_w.view(n_blk, blk_nodes, m_dim), l_chol).reshape(
-            num_nodes, m_dim
-        )
+        with _disable_autocast(rhs.device):
+            l_chol = sys.cholesky_L.to(work_dtype)
+            sol = torch.cholesky_solve(b_w.view(n_blk, blk_nodes, m_dim), l_chol).reshape(
+                num_nodes, m_dim
+            )
         return sol, {"steps": 1.0, "rel_residual": 0.0}
 
     if sys.mode == "cholesky_dual" and sys.cholesky_L_dual is not None:
-        inv_alpha = (1.0 / alphas.to(work_dtype).view(n_blk, blk_nodes, 1).clamp_min(1e-12))
-        sqrt_om = omegas.to(work_dtype).view(n_blk, sys.n_sup, 1).clamp_min(0.0).sqrt()
-        z0 = inv_alpha * b_w.view(n_blk, blk_nodes, m_dim)  # (n_blk, blk_nodes, m)
-        w_dt = sys.w_blk.dtype
-        wz0 = _dense_w_matmul(
-            sys.w_blk, z0.to(w_dt), b_solve, sys.num_heads, sys.w_shared_across_b
-        ).to(work_dtype)
-        c_rhs = sqrt_om * wz0  # (n_blk, n_sup, m)
-        y_dual = torch.cholesky_solve(c_rhs, sys.cholesky_L_dual.to(work_dtype))
-        wt_sy = _dense_wt_matmul(
-            sys.w_blk, (sqrt_om * y_dual).to(w_dt), b_solve, sys.num_heads, sys.w_shared_across_b
-        ).to(work_dtype)
-        sol = (z0 - inv_alpha * wt_sy).reshape(num_nodes, m_dim)
+        with _disable_autocast(rhs.device):
+            inv_alpha = (1.0 / alphas.to(work_dtype).view(n_blk, blk_nodes, 1).clamp_min(1e-12))
+            sqrt_om = omegas.to(work_dtype).view(n_blk, sys.n_sup, 1).clamp_min(0.0).sqrt()
+            z0 = inv_alpha * b_w.view(n_blk, blk_nodes, m_dim)  # (n_blk, blk_nodes, m)
+            w_dt = sys.w_blk.dtype
+            wz0 = _dense_w_matmul(
+                sys.w_blk, z0.to(w_dt), b_solve, sys.num_heads, sys.w_shared_across_b
+            ).to(work_dtype)
+            c_rhs = sqrt_om * wz0  # (n_blk, n_sup, m)
+            y_dual = torch.cholesky_solve(c_rhs, sys.cholesky_L_dual.to(work_dtype))
+            wt_sy = _dense_wt_matmul(
+                sys.w_blk, (sqrt_om * y_dual).to(w_dt), b_solve, sys.num_heads, sys.w_shared_across_b
+            ).to(work_dtype)
+            sol = (z0 - inv_alpha * wt_sy).reshape(num_nodes, m_dim)
         return sol, {"steps": 1.0, "rel_residual": 0.0}
 
     assert sys.a_blk_f32 is not None and sys.diag_wt_om_w is not None
@@ -1942,31 +1956,33 @@ def solve_dense_block_values(
         v_blk = v_w.view(n_blk, n_sup, m_dim)
 
     if sys.mode == "cholesky_dual" and sys.cholesky_L_dual is not None:
-        # Exact push-through identity: (S^T S + Lambda_a)^{-1} S^T U = Lambda_a^{-1} S^T G^{-1} U
-        sqrt_om = omegas.to(work_dtype).view(n_blk, n_sup, 1).clamp_min(0.0).sqrt()
-        inv_alpha = 1.0 / alphas.to(work_dtype).view(n_blk, blk_nodes, 1).clamp_min(1e-12)
-        u_rhs = sqrt_om * v_blk  # (n_blk, n_sup, m)
-        y_dual = torch.cholesky_solve(u_rhs, sys.cholesky_L_dual.to(work_dtype))
-        w_dt = sys.w_blk.dtype
-        wt_sy = _dense_wt_matmul(
-            sys.w_blk, (sqrt_om * y_dual).to(w_dt), b_solve, nh, sys.w_shared_across_b
-        ).to(work_dtype)
-        sol = (inv_alpha * wt_sy).reshape(num_nodes, m_dim)
+        with _disable_autocast(targets.device):
+            # Exact push-through identity: (S^T S + Lambda_a)^{-1} S^T U = Lambda_a^{-1} S^T G^{-1} U
+            sqrt_om = omegas.to(work_dtype).view(n_blk, n_sup, 1).clamp_min(0.0).sqrt()
+            inv_alpha = 1.0 / alphas.to(work_dtype).view(n_blk, blk_nodes, 1).clamp_min(1e-12)
+            u_rhs = sqrt_om * v_blk  # (n_blk, n_sup, m)
+            y_dual = torch.cholesky_solve(u_rhs, sys.cholesky_L_dual.to(work_dtype))
+            w_dt = sys.w_blk.dtype
+            wt_sy = _dense_wt_matmul(
+                sys.w_blk, (sqrt_om * y_dual).to(w_dt), b_solve, nh, sys.w_shared_across_b
+            ).to(work_dtype)
+            sol = (inv_alpha * wt_sy).reshape(num_nodes, m_dim)
         return sol, {"steps": 1.0, "rel_residual": 0.0}
 
-    if sys.wt_om_dt is not None:
-        rhs = (
-            torch.bmm(sys.wt_om_dt, v_blk.to(sys.wt_om_dt.dtype))
-            .to(work_dtype)
-            .reshape(num_nodes, m_dim)
-        )
-    else:
-        om_v = (omegas.to(work_dtype).view(n_blk, n_sup, 1) * v_blk).to(sys.w_blk.dtype)
-        rhs = (
-            _dense_wt_matmul(sys.w_blk, om_v, b_solve, nh, sys.w_shared_across_b)
-            .to(work_dtype)
-            .reshape(num_nodes, m_dim)
-        )
+    with _disable_autocast(targets.device):
+        if sys.wt_om_dt is not None:
+            rhs = (
+                torch.bmm(sys.wt_om_dt, v_blk.to(sys.wt_om_dt.dtype))
+                .to(work_dtype)
+                .reshape(num_nodes, m_dim)
+            )
+        else:
+            om_v = (omegas.to(work_dtype).view(n_blk, n_sup, 1) * v_blk).to(sys.w_blk.dtype)
+            rhs = (
+                _dense_wt_matmul(sys.w_blk, om_v, b_solve, nh, sys.w_shared_across_b)
+                .to(work_dtype)
+                .reshape(num_nodes, m_dim)
+            )
     return solve_dense_block_rhs(
         sys,
         rhs,
@@ -2023,11 +2039,12 @@ def solve_pcg_rhs(
         }
 
     if prebuilt_cholesky_L is not None:
-        n_blk_c = int(prebuilt_cholesky_L.shape[0])
-        blk_nodes_c = int(prebuilt_cholesky_L.shape[1])
-        sol_c = torch.cholesky_solve(
-            b.view(n_blk_c, blk_nodes_c, m_dim), prebuilt_cholesky_L.to(work_dtype)
-        ).reshape(num_nodes, m_dim)
+        with _disable_autocast(b.device):
+            n_blk_c = int(prebuilt_cholesky_L.shape[0])
+            blk_nodes_c = int(prebuilt_cholesky_L.shape[1])
+            sol_c = torch.cholesky_solve(
+                b.view(n_blk_c, blk_nodes_c, m_dim), prebuilt_cholesky_L.to(work_dtype)
+            ).reshape(num_nodes, m_dim)
         return sol_c, {"steps": 1.0, "rel_residual": 0.0}
 
     diag_override: torch.Tensor | None = None
@@ -2037,19 +2054,21 @@ def solve_pcg_rhs(
         blk_nodes_d = int(a_blk_in.shape[1])
         a_blk_f = a_blk_in.to(work_dtype)
         if _cholesky_enabled(use_cholesky, device=b.device) and blk_nodes_d <= 1024:
-            a_reg = 0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))
-            a_reg.diagonal(dim1=-2, dim2=-1).add_(a.view(n_blk_d, blk_nodes_d))
-            l_chol = _safe_cholesky(a_reg)
-            sol_c = torch.cholesky_solve(b.view(n_blk_d, blk_nodes_d, m_dim), l_chol).reshape(
-                num_nodes, m_dim
-            )
+            with _disable_autocast(b.device):
+                a_reg = 0.5 * (a_blk_f + a_blk_f.transpose(-1, -2))
+                a_reg.diagonal(dim1=-2, dim2=-1).add_(a.view(n_blk_d, blk_nodes_d))
+                l_chol = _safe_cholesky(a_reg)
+                sol_c = torch.cholesky_solve(b.view(n_blk_d, blk_nodes_d, m_dim), l_chol).reshape(
+                    num_nodes, m_dim
+                )
             return sol_c, {"steps": 1.0, "rel_residual": 0.0}
         diag_override = diag_wt_om_w.to(work_dtype)
 
         def apply_A(X: torch.Tensor) -> torch.Tensor:
-            x_blk = X.view(n_blk_d, blk_nodes_d, m_dim)
-            atx = torch.bmm(a_blk_f, x_blk).reshape(num_nodes, m_dim)
-            return atx + a.unsqueeze(-1) * X
+            with _disable_autocast(X.device):
+                x_blk = X.view(n_blk_d, blk_nodes_d, m_dim)
+                atx = torch.bmm(a_blk_f, x_blk).to(work_dtype).reshape(num_nodes, m_dim)
+                return atx + a.unsqueeze(-1) * X
     elif prebuilt_csr is not None:
         w_csr, wt_om_csr, spmm_dt = prebuilt_csr
 
@@ -2426,7 +2445,7 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
         prebuilt_dense: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype] | None = None
         dense_sys_use: DenseBlockSystem | None = None
 
-        with torch.no_grad():
+        with torch.no_grad(), _disable_autocast(targets.device):
             if prebuilt_dense_sys is not None:
                 dense_sys_use = prebuilt_dense_sys
                 saved_w_blk = prebuilt_dense_sys.w_blk
@@ -2594,7 +2613,7 @@ class LatticePCGImplicitSolve(torch.autograd.Function):
         b_solve = max(1, num_blocks // nh)
         n_sup = n_rows // max(1, num_blocks) if nh > 1 else n_rows
 
-        with torch.no_grad():
+        with torch.no_grad(), _disable_autocast(grad_m_star.device):
             can_compact_cuda = (
                 work_dtype == torch.float32
                 and indices.device.type == "cuda"
