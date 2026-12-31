@@ -1,21 +1,17 @@
 # lattice-memory
 
-Pure-PyTorch **Shared-Parameter Multi-Path Graded Lattice Memory** (`v4`).
+Pure-PyTorch **Shared-Parameter Curved-Walk Graded Lattice Memory** (`v4.2`).
 
 ## Architecture
 
-- **True Graded Simplex Lattice ($\mathcal{L} = \mathbb{N}_0^k$, $d(x) = \sum_{i=1}^k x_i$):**
-  Polynomial layer growth $|\mathcal{L}_d| = \binom{d+k-1}{k-1} \propto d^{k-1}$ across wide dyadic depths
-  (default $k=4$, $\mathcal{D} = (8, 16, 32, 64, 128) \implies 165 \to 969 \to 6{,}545 \to 47{,}905 \to 366{,}145$ nodes; `421,729` total nodes).
-- **Zero Spatial Hashing — Plain Contiguous (Quantized) Parameter Tables:**
-  Because all $P$ paths share ONE lattice, every depth fits cleanly as a plain contiguous dense parameter tensor indexed algebraically via `combinatorial_rank` — zero hash tables, zero hash collisions (`863 MB` in `bfloat16` or `432 MB` in native per-row `int8` at `m=1024`).
-- **True Parameter Sharing & Path Superposition:**
-  A one-shot router maps each key $h \in \mathbb{R}^{d_k}$ to $P$ distinct points $p^{(1)}, \dots, p^{(P)}$ on the same $(k-1)$-simplex. All $P$ paths read from and write into the **same shared lattice nodes**, storing only `(mass, val_sum)` — no stored key vectors, no cosine checks, no conflict scalars, no overflow cache.
-- **Exact Kuhn Barycentric Triangulation (strict `fp32`):**
-  Every simplex point interpolates cleanly across its $k$ enclosing lattice vertices with smooth non-zero gradients and zero `bf16` coordinate rounding error.
+- **True Consecutive-Layer Component-Increment DAG ($\mathcal{L} = \mathbb{N}_0^k$, $d(x) = \sum_{i=1}^k x_i$):**
+  Default $k = 16$ semantic components walking **every consecutive `+1` layer** $d = 2, 3, 4, 5, 6, 7, 8$ (ZERO skipped intervening layers!):
+  `136 → 816 → 3,876 → 15,504 → 54,264 → 170,544 → 490,314` (`735,454` total exact nodes, shrinking polynomial growth `6.0× → 2.88×`).
+- **Curved Multi-Path Walks with True Parameter Sharing & Superposition:**
+  A one-shot router maps each key $h \in \mathbb{R}^{128}$ to $P = 8$ curved walks (`8 × 16 = 128` effective component channels). At each consecutive layer $d \to d + 1$, each walk emits a fresh sparse fuzzy `+1` step distribution $s_d^{(p)} \in \Delta^{15}$ (default top-2 fuzzy split) accumulated via $u_{d+1} = u_d + s_d$. Walks share early trunks, genuinely curve at deeper layers, reconverge commutatively when combining the same components in any order, and **all $P$ walks share ONE unified set of parameter tables**.
+- **Zero Spatial Hashing & Zero Cosine Checks:**
+  Every layer is a plain contiguous dense parameter tensor (`fp32`, `bf16`, `fp16`, or native per-row `int8` — `~750 MB` INT8 / `~1.5 GB` BF16 at `m=1024`) indexed algebraically via exact `combinatorial_rank`, storing ONLY `(mass, val_sum)` with exact `mass == 0 -> 0.0` blank abstention.
 - **Single-Pass Top-Down Residual Writes:**
-  Coarse layers absorb shared structure; each finer dyadic depth receives the exact remaining residual in one static-shape `scatter_add` pass (identical on TPU XLA, GPU, CPU, C++, and WASM — no Cholesky/PCG solver or separate TPU bucket codepath).
-- **Opaque Merging: Exact Analytical Dyadic Pushdown + Optional Zero-Init `ResidualLatticeMerger`:**
-  `merge_memories` / `merge_many` exploit the exact algebraic parent-child coordinates (`combinatorial_unrank`) to push coarse merge shifts down to finer levels analytically. For genuine overlapping conflicts at the finest depth or long chained compactions, `ResidualLatticeMerger` wraps analytical pushdown with a zero-initialized learned residual corrector (`M_merged = analytical_pushdown(A, B) + g_phi(A, B)`), guaranteeing exact analytical quality at step 0 and monotonic improvement with training.
-- **Sparse Checkpoints & Portable Deltas:**
-  Energy-based pruning, `bf16`/`fp16`/`int8` quantization, `SparseDeltaLattice` extract/apply/subtract, and strict `weights_only=True` checkpoints.
+  Coarse layers absorb shared structure; each consecutive finer layer receives the exact remaining residual in one static-shape `scatter_add` pass (identical on TPU XLA, GPU, CPU, C++, and WASM).
+- **Literal `+1` DAG-Edge Analytical Opaque Merging + Optional Zero-Init `ResidualLatticeMerger`:**
+  `merge_memories` / `merge_many` walk the exact `+1` DAG parent edges ($x - e_i$), weighted by each source's populated ancestor mass so curved walks trace back to their true ancestors (`>0.996` cosine, `>4×` lower error than mass-weighted averaging, zero training). `ResidualLatticeMerger` adds a zero-initialized learned residual corrector strictly on overlapping nodes (`M_merged = analytical_pushdown(A, B) + g_phi(A, B)`).

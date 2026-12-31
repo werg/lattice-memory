@@ -49,6 +49,7 @@ def _push_coarse_delta_to_children(
     parent_lvl: int,
     child_lvl: int,
     delta_parent: torch.Tensor,  # (C_parent, m)
+    parent_mass: torch.Tensor,  # (C_parent,) source mass at parent_lvl (identifies curved-walk ancestors!)
     child_mass: torch.Tensor,  # (C_child,)
     child_val_sum: torch.Tensor,  # (C_child, m) modified in-place
     *,
@@ -62,17 +63,32 @@ def _push_coarse_delta_to_children(
         return
     d_child = mem.depths[child_lvl]
     d_parent = mem.depths[parent_lvl]
-    coords = combinatorial_unrank(active_idx, d_child, mem.config.simplex_dim, mem._binom)
+    k = mem.config.simplex_dim
+    coords = combinatorial_unrank(active_idx, d_child, k, mem._binom)  # (A, k)
 
-    p_child = coords.float() / float(max(d_child, 1))
-    parent_verts, parent_w = kuhn_barycentric_triangulate(p_child, d_parent)  # (A, k, k), (A, k)
-    parent_slots = mem._level_indices(parent_verts, parent_lvl)  # (A, k)
+    if d_child == d_parent + 1:
+        # Exact literal +1 DAG parent edges: every node x in L_{d+1} has parents (x - e_i) in L_d
+        # for each i with x_i > 0. Weight by source parent mass so curved walks follow their
+        # actual populated ancestors rather than diluting across unvisited parents!
+        eye = torch.eye(k, dtype=torch.int64, device=coords.device)  # (k, k)
+        parent_coords = (coords.unsqueeze(1) - eye.unsqueeze(0)).clamp(min=0)  # (A, k, k)
+        valid_edge = (coords > 0).float()  # (A, k)
+        parent_slots = mem._level_indices(parent_coords, parent_lvl).clamp(0, delta_parent.shape[0] - 1)
+        src_pm = parent_mass[parent_slots] * valid_edge  # (A, k)
+        has_pop = (src_pm.sum(dim=-1, keepdim=True) > 1e-6).float()
+        w_pop = src_pm / src_pm.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        w_unif = coords.float() / float(d_child)
+        parent_w = has_pop * w_pop + (1.0 - has_pop) * w_unif
+    else:
+        p_child = coords.float() / float(max(d_child, 1))
+        parent_verts, parent_w = kuhn_barycentric_triangulate(p_child, d_parent)  # (A, k, k), (A, k)
+        parent_slots = mem._level_indices(parent_verts, parent_lvl)  # (A, k)
 
     gathered_delta = delta_parent[parent_slots]  # (A, k, m)
     shift = torch.einsum("ak,akm->am", parent_w, gathered_delta) * float(parent_scale)
 
     m_c = child_mass[active_idx]
-    occ_c = (m_c / (m_c + float(alpha))).clamp(min=0.25)
+    occ_c = (m_c / (m_c + float(alpha))).clamp(min=0.50)
     val_delta = shift / (occ_c.unsqueeze(-1) * max(float(child_scale), 1e-4))
     child_val_sum[active_idx] = child_val_sum[active_idx] + m_c.unsqueeze(-1) * val_delta
 
@@ -121,11 +137,11 @@ def _analytical_merge_states(
             delta_b = torch.where((mb > 1e-6).unsqueeze(-1), eff_b - eff_m, torch.zeros_like(eff_b))
 
             _push_coarse_delta_to_children(
-                mem_a, lvl, lvl + 1, delta_a, m_a[lvl + 1], v_a[lvl + 1],
+                mem_a, lvl, lvl + 1, delta_a, ma, m_a[lvl + 1], v_a[lvl + 1],
                 alpha=alpha, parent_scale=float(scales[lvl].item()), child_scale=float(scales[lvl + 1].item()),
             )
             _push_coarse_delta_to_children(
-                mem_a, lvl, lvl + 1, delta_b, m_b[lvl + 1], v_b[lvl + 1],
+                mem_a, lvl, lvl + 1, delta_b, mb, m_b[lvl + 1], v_b[lvl + 1],
                 alpha=alpha, parent_scale=float(scales[lvl].item()), child_scale=float(scales[lvl + 1].item()),
             )
 

@@ -17,6 +17,7 @@ from lattice_memory.compression import (
     subtract_sparse_delta,
 )
 from lattice_memory.core import (
+    DEFAULT_CONSECUTIVE_DEPTHS,
     LATTICE_V4_SCHEMA,
     DifferentiableLatticeMemory,
     LatticeConfig,
