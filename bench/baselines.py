@@ -45,8 +45,18 @@ __all__ = [
     "KBKVEditor",
     "KBFFNHyperLoRA",
     "KBControlProjector",
+    "KBMemoryTokenReader",
+    "ALL_KB_CHANNELS",
     "NanoLatticeModel",
 ]
+
+ALL_KB_CHANNELS: tuple[str, ...] = (
+    "prefix_kv",
+    "kv_edits",
+    "ffn_hyperlora",
+    "control_vectors",
+    "memory_token_reader",
+)
 
 
 def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
@@ -165,6 +175,7 @@ class BaseBenchModel(nn.Module):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         raise NotImplementedError
 
@@ -184,6 +195,7 @@ class NoKBModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         logits = self.backbone(input_ids)
         loss = self.compute_loss(logits, targets)
@@ -299,6 +311,7 @@ class EngramBaseline(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         def hook(h_mid: torch.Tensor, ids: torch.Tensor) -> KBInjectionPayload | None:
             if blank_kb:
@@ -399,6 +412,7 @@ class ProductKeyBaseline(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         def hook(h_mid: torch.Tensor, _ids: torch.Tensor) -> KBInjectionPayload | None:
             if blank_kb:
@@ -820,8 +834,92 @@ class KBControlProjector(nn.Module):
         return deltas
 
 
+class KBMemoryTokenReader(nn.Module):
+    """Channel 5: Post-``final_norm`` FWEM uncertainty-gated Memory-Token Reader (MTR).
+
+    Mirrors NatLang's ``UncertaintyGatedMemoryTokenReader``: computes token-level predictive
+    entropy from preliminary ``lm_head(h_final)`` logits, softly gates by normalized entropy above
+    a learned threshold, cross-attends over ALL ``Q * (L + P)`` lattice slots conditioned on
+    ``h_final``, and injects an additive residual before the final ``lm_head`` projection.
+    Preserves exact ``0 -> 0`` blank-KB abstention!
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        value_dim: int,
+        context_dim: int = 128,
+        max_slots: int = 128,
+        entropy_threshold: float = 0.25,
+        entropy_sharpness: float = 6.0,
+        max_gate_scale: float = 1.5,
+        init_gate: float = 0.25,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.value_dim = int(value_dim)
+        self.context_dim = int(context_dim)
+        self.max_slots = int(max_slots)
+        self.entropy_sharpness = float(entropy_sharpness)
+        self.max_gate_scale = float(max_gate_scale)
+
+        gen = torch.Generator(device="cpu").manual_seed(0x4D545235)
+        self.q_proj = nn.Linear(self.hidden_dim, self.context_dim, bias=False)
+        self.k_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        self.v_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        self.out_proj = nn.Linear(self.context_dim, self.hidden_dim, bias=False)
+        nn.init.normal_(self.q_proj.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+        nn.init.normal_(self.k_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+        nn.init.normal_(self.v_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+        nn.init.normal_(self.out_proj.weight, std=1.0 / math.sqrt(self.context_dim), generator=gen)
+
+        self.slot_attn_logits = nn.Parameter(torch.zeros(self.max_slots, dtype=torch.float32))
+        self.score_scale = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
+        self.slot_sink_logit = nn.Parameter(torch.full((1,), -2.0, dtype=torch.float32))
+        self.entropy_threshold = nn.Parameter(torch.tensor(float(entropy_threshold), dtype=torch.float32))
+        raw_init = (
+            math.atanh(max(-0.95, min(0.95, float(init_gate) / max(self.max_gate_scale, 1e-6))))
+            if init_gate != 0.0
+            else 0.0
+        )
+        self.mtr_gate = nn.Parameter(torch.tensor(raw_init, dtype=torch.float32))
+
+    def prepare_kv(self, slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        w_dt = self.k_proj.weight.dtype
+        s_bounded = _soft_rms_bound(slots).to(w_dt)
+        return self.k_proj(s_bounded), self.v_proj(s_bounded)
+
+    def apply(
+        self,
+        h_final: torch.Tensor,  # (B, T, D) post-final_norm
+        pre_logits: torch.Tensor,  # (B, T, V) float32
+        k_s: torch.Tensor,  # (B, T, S, C)
+        v_s: torch.Tensor,  # (B, T, S, C)
+        scores: torch.Tensor,  # (B, T, S)
+    ) -> torch.Tensor:
+        k_slots = int(scores.shape[-1])
+        out_dt = h_final.dtype if h_final.is_floating_point() else torch.float32
+        w_dt = self.q_proj.weight.dtype
+        q_final = self.q_proj(h_final.to(w_dt))
+        prior = _slice_slot_prior(self.slot_attn_logits, k_slots)
+        ctx = _cross_attend_rich_slots(q_final, k_s, v_s, scores, prior, self.score_scale, self.slot_sink_logit)
+
+        # Normalized predictive entropy in [0, 1] -> uncertainty gate (detached logits for clean stability)
+        with torch.no_grad():
+            log_p = F.log_softmax(pre_logits.detach().float(), dim=-1)
+            probs = log_p.exp()
+            ent = -(probs * log_p).sum(dim=-1)  # (B, T)
+            norm_ent = ent / max(math.log(float(pre_logits.shape[-1])), 1.0)
+        thr = self.entropy_threshold.float().clamp(0.0, 0.9)
+        u_gate = torch.sigmoid(self.entropy_sharpness * (norm_ent - thr)).unsqueeze(-1)  # (B, T, 1)
+        gate = self.max_gate_scale * torch.tanh(self.mtr_gate.float())
+        raw = self.out_proj(ctx.to(self.out_proj.weight.dtype))
+        return (raw.float() * u_gate * gate).to(out_dt)
+
+
 class NanoLatticeModel(BaseBenchModel):
-    """Arm 4: Full ``werg/lattice-memory`` integrated onto the 2026 NanoChat backbone with all 4 KB channels."""
+    """Arm 4: Full ``werg/lattice-memory`` integrated onto the 2026 NanoChat backbone with all 5 KB channels."""
 
     model_name: str = "NanoLattice (Ours)"
 
@@ -886,7 +984,7 @@ class NanoLatticeModel(BaseBenchModel):
             else min(128, max(64, self.lattice_config.value_dim))
         )
 
-        # All 4 injection channels active simultaneously over ALL Q * (L + P) rich slots!
+        # All 5 injection channels active simultaneously over ALL Q * (L + P) rich slots!
         self.kv_editor = KBKVEditor(
             hidden_dim=lm_config.n_embd,
             value_dim=self.lattice_config.value_dim,
@@ -915,6 +1013,13 @@ class NanoLatticeModel(BaseBenchModel):
             max_slots=max_slots,
             init_gate=init_gate * 1.5,
         )
+        self.memory_token_reader = KBMemoryTokenReader(
+            hidden_dim=lm_config.n_embd,
+            value_dim=self.lattice_config.value_dim,
+            context_dim=ctx_dim,
+            max_slots=max_slots,
+            init_gate=init_gate,
+        )
 
         # Warm-start slot priors toward cumulative curved-walk path slots (indices L..L+P-1 per query),
         # with query 0 (canonical aligned facet) slightly prioritized at step 0 while all Q queries stay active.
@@ -932,9 +1037,10 @@ class NanoLatticeModel(BaseBenchModel):
                         self.kv_editor.prefix_slot_attn_logits[:, :, p_start:p_end] = bias_val
                     self.ffn_hyper_lora.slot_attn_logits[:, p_start:p_end] = bias_val
                     self.control_projector.slot_attn_logits[:, p_start:p_end] = bias_val
+                    self.memory_token_reader.slot_attn_logits[p_start:p_end] = bias_val
 
     def active_param_count(self) -> int:
-        # Backbone + router + multi-query projector + 4 injection channels (excludes external lattice tables
+        # Backbone + router + multi-query projector + 5 injection channels (excludes external lattice tables
         # and offline source_writer MLP which only runs at ingestion time).
         extra = (
             sum(p.numel() for p in self.memory.router.parameters())
@@ -943,6 +1049,7 @@ class NanoLatticeModel(BaseBenchModel):
             + sum(p.numel() for p in self.kv_editor.parameters())
             + sum(p.numel() for p in self.ffn_hyper_lora.parameters())
             + sum(p.numel() for p in self.control_projector.parameters())
+            + sum(p.numel() for p in self.memory_token_reader.parameters())
         )
         return super().active_param_count() + extra
 
@@ -1095,9 +1202,11 @@ class NanoLatticeModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> tuple[KBInjectionPayload, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         bsz, seq_len, _ = h_mid.shape
         rich_k = self.num_queries * (self.memory.num_levels + self.lattice_config.num_paths)
+        off = frozenset(disabled_channels) if disabled_channels else frozenset()
 
         if blank_kb:
             slots = h_mid.new_zeros((bsz, seq_len, rich_k, self.lattice_config.value_dim))
@@ -1114,15 +1223,17 @@ class NanoLatticeModel(BaseBenchModel):
             slots = bank.shared_payloads  # (B, T, Q*(L+P), value_dim)
             scores = bank.scores.float()  # (B, T, Q*(L+P))
 
-            # Router balance + path separation + multi-query orthogonality regularization
-            flat_q = multi_q.reshape(-1, self.lattice_config.key_dim)
-            # Subsample positions for cheap exact regularization on long sequences
-            if flat_q.shape[0] > 512:
-                flat_q = flat_q[:512]
-            walks = self.memory.router(flat_q)
-            aux_loss = self.memory.router.diversity_and_balance_loss(walks) + 0.5 * self.mq_projector.diversity_loss(
-                multi_q
-            )
+            # Router balance + path separation + cross-key separation + multi-query orthogonality (train-only!)
+            if self.training:
+                flat_q = multi_q.reshape(-1, self.lattice_config.key_dim)
+                if flat_q.shape[0] > 512:
+                    flat_q = flat_q[:512]
+                walks = self.memory.router(flat_q)
+                aux_loss = self.memory.router.diversity_and_balance_loss(walks) + 0.5 * self.mq_projector.diversity_loss(
+                    multi_q
+                )
+            else:
+                aux_loss = h_mid.new_zeros((), dtype=torch.float32)
 
             if swap_kb:
                 if bsz > 1:
@@ -1139,13 +1250,43 @@ class NanoLatticeModel(BaseBenchModel):
 
             conf = scores.mean(dim=-1)
 
-        # Compute ALL 4 injection channels from the exact same rich Q*(L+P) lattice bank!
-        delta_k, delta_v, prefix_k, prefix_v, prefix_sink = self.kv_editor(slots, scores, h_mid)
-        lora_cores = self.ffn_hyper_lora.build_layer_fn(slots, scores, h_mid)
-        control_deltas = self.control_projector(slots, scores, h_mid)
+        # Compute ALL 5 injection channels from the exact same rich Q*(L+P) lattice bank!
+        use_kv_edits = "kv_edits" not in off
+        use_prefix_kv = "prefix_kv" not in off
+        use_ffn_lora = "ffn_hyperlora" not in off
+        use_control = "control_vectors" not in off
+        use_mtr = "memory_token_reader" not in off
 
-        def ffn_lora_cb(layer_idx: int, x_norm: torch.Tensor) -> torch.Tensor | None:
-            return self.ffn_hyper_lora.apply_layer(layer_idx, x_norm, lora_cores)
+        if use_kv_edits or use_prefix_kv:
+            delta_k, delta_v, prefix_k, prefix_v, prefix_sink = self.kv_editor(slots, scores, h_mid)
+            if not use_kv_edits:
+                delta_k, delta_v = {}, {}
+            if not use_prefix_kv:
+                prefix_k, prefix_v, prefix_sink = {}, {}, {}
+        else:
+            delta_k, delta_v, prefix_k, prefix_v, prefix_sink = {}, {}, {}, {}, {}
+
+        if use_ffn_lora:
+            lora_cores = self.ffn_hyper_lora.build_layer_fn(slots, scores, h_mid)
+
+            def ffn_lora_cb(layer_idx: int, x_norm: torch.Tensor) -> torch.Tensor | None:
+                return self.ffn_hyper_lora.apply_layer(layer_idx, x_norm, lora_cores)
+        else:
+            lora_cores = {}
+            ffn_lora_cb = None
+
+        control_deltas = self.control_projector(slots, scores, h_mid) if use_control else {}
+
+        mtr_diag_holder: list[torch.Tensor] = []
+        if use_mtr:
+            mtr_k, mtr_v = self.memory_token_reader.prepare_kv(slots)
+
+            def mtr_cb(h_final: torch.Tensor, pre_logits: torch.Tensor) -> torch.Tensor | None:
+                d_mtr = self.memory_token_reader.apply(h_final, pre_logits, mtr_k, mtr_v, scores)
+                mtr_diag_holder.append(d_mtr.detach().float().abs().max())
+                return d_mtr
+        else:
+            mtr_cb = None
 
         payload = KBInjectionPayload(
             prefix_k=prefix_k,
@@ -1155,8 +1296,9 @@ class NanoLatticeModel(BaseBenchModel):
             delta_v=delta_v,
             ffn_hyper_lora_fn=ffn_lora_cb,
             control_deltas=control_deltas,
+            mtr_fn=mtr_cb,
         )
-        diag = {
+        diag: dict[str, Any] = {
             "prefix_norm": sum(v.detach().float().abs().max() for v in prefix_v.values())
             if prefix_v
             else h_mid.new_zeros(()),
@@ -1169,6 +1311,7 @@ class NanoLatticeModel(BaseBenchModel):
             "control_norm": sum(c.detach().float().abs().max() for c in control_deltas.values())
             if control_deltas
             else h_mid.new_zeros(()),
+            "_mtr_holder": mtr_diag_holder,
         }
         if multi_q_out is not None:
             diag["multi_q"] = multi_q_out
@@ -1184,10 +1327,11 @@ class NanoLatticeModel(BaseBenchModel):
         swap_kb: bool = False,
         kb_state: LatticeMemoryState | None = None,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+        disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         aux_holder: list[torch.Tensor] = []
         conf_holder: list[torch.Tensor] = []
-        diag_holder: list[dict[str, torch.Tensor]] = []
+        diag_holder: list[dict[str, Any]] = []
 
         def hook(h_mid: torch.Tensor, _ids: torch.Tensor) -> KBInjectionPayload:
             payload, aux, conf, diag = self._build_kb_payload(
@@ -1197,6 +1341,7 @@ class NanoLatticeModel(BaseBenchModel):
                 swap_kb=swap_kb,
                 kb_state=kb_state,
                 sparse_leaves=sparse_leaves,
+                disabled_channels=disabled_channels,
             )
             aux_holder.append(aux)
             conf_holder.append(conf)
@@ -1205,10 +1350,16 @@ class NanoLatticeModel(BaseBenchModel):
 
         logits = self.backbone(input_ids, split_hook=hook)
         loss = self.compute_loss(logits, targets)
+        extras: dict[str, Any] = {}
+        if diag_holder:
+            raw_d = diag_holder[0]
+            mtr_h = raw_d.pop("_mtr_holder", [])
+            raw_d["mtr_norm"] = mtr_h[0] if mtr_h else logits.new_zeros(())
+            extras = raw_d
         return ModelOutput(
             logits=logits,
             loss=loss,
             aux_loss=aux_holder[0] if aux_holder else logits.new_zeros(()),
             confidence=conf_holder[0] if conf_holder else None,
-            extras=diag_holder[0] if diag_holder else {},
+            extras=extras,
         )

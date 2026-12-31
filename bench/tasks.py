@@ -208,14 +208,25 @@ class MultiDomainBenchmark:
         self.seed = int(seed)
         rng = random.Random(self.seed)
 
-        # Build a large pool of unique compositional entities (syllable_a syllable_b d1 d2)
-        all_entities = [
-            f"{sa} {sb} {d1} {d2}"
-            for sa in _SYLLABLES_A
-            for sb in _SYLLABLES_B
-            for d1 in range(10)
-            for d2 in range(10)
-        ]
+        # Build a large pool of unique compositional entities (scales seamlessly to 1M+ facts!)
+        total_needed = int(n_train_facts) + int(n_hotswap_facts) + int(n_seesaw_facts) + 2 * int(n_expert_facts)
+        if total_needed <= 90_000:
+            all_entities = [
+                f"{sa} {sb} {d1} {d2}"
+                for sa in _SYLLABLES_A
+                for sb in _SYLLABLES_B
+                for d1 in range(10)
+                for d2 in range(10)
+            ]
+        else:
+            all_entities = [
+                f"{sa} {sb} {d1} {d2} {d3}"
+                for sa in _SYLLABLES_A
+                for sb in _SYLLABLES_B
+                for d1 in range(10)
+                for d2 in range(10)
+                for d3 in range(10)
+            ]
         rng.shuffle(all_entities)
         cursor = 0
         fact_counter = 0
@@ -426,6 +437,21 @@ class TextShardBenchmark:
         # Plain text -> UTF-8 byte-level tokens (universal, zero external tokenizer dependencies!)
         raw_bytes = path.read_bytes()[:max_tokens]
         return torch.tensor(list(raw_bytes), dtype=torch.long)
+
+    def sample_corpus_chunks(
+        self,
+        split: str,
+        num_chunks: int,
+        rng: random.Random,
+        *,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Sample ``num_chunks`` raw text chunks ``(N, seq_len)`` for persistent corpus KB writes."""
+        stream = self.train_tokens if split == "train" else self.val_tokens
+        t_len = self.seq_len
+        max_start = max(0, len(stream) - t_len - 1)
+        chunks = [stream[rng.randint(0, max_start) :][0:t_len] for _ in range(max(1, int(num_chunks)))]
+        return torch.stack(chunks, dim=0).to(device)
 
     def sample_batch(
         self,

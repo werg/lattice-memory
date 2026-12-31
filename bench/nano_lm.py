@@ -12,11 +12,12 @@ Architecture (faithful to 2026 ``nanochat/gpt.py``):
 - ReLU^2 MLP (``F.relu(x).square()`` default; SwiGLU also supported), untied ``wte`` / ``lm_head``,
   zero-initialized ``o_proj`` / ``c_proj`` / ``lm_head``, and logit softcap
   (``15.0 * tanh(logits / 15.0)``).
-- Clean zero-overhead split-layer hooks for all 4 external KB injection channels:
+- Clean zero-overhead split-layer hooks for all 5 external KB injection channels:
     1. Direct virtual KB KV prefix tokens (``prefix_k, prefix_v``) with note-count sink normalization,
     2. Pre-RoPE additive KV-cache edits (``delta_k, delta_v``) on upper attention layers,
-    3. Dynamic upper-layer FFN HyperLoRA (rank 16-32) conditioned on retrieved lattice slots,
-    4. Full-lattice multi-layer residual control/steering vectors (``control_deltas``).
+    3. Dynamic upper-layer FFN HyperLoRA (rank 16-64) conditioned on retrieved lattice slots,
+    4. Full-lattice multi-layer residual control/steering vectors (``control_deltas``),
+    5. Post-``final_norm`` FWEM uncertainty-gated memory-token reader (``mtr_fn`` before ``lm_head``).
 - Muon (quintic Newton-Schulz orthogonalized momentum) on 2D hidden Transformer matrices +
   per-group AdamW on embeddings, ``lm_head``, ``value_embeds``, ``resid_lambdas``/``x0_lambdas``,
   and lattice/KB projections, with NanoChat's trapezoidal warmup + linear warmdown schedule.
@@ -189,12 +190,34 @@ PRESETS: dict[str, dict[str, int | str | float | bool]] = {
         "mlp_type": "relu2",
         "window_pattern": "SSSL",
     },
+    "medium": {
+        "n_layer": 12,
+        "n_head": 12,
+        "n_kv_head": 4,
+        "n_embd": 768,
+        "mlp_hidden": 3072,
+        "max_seq_len": 512,
+        "sliding_window": 128,
+        "mlp_type": "relu2",
+        "window_pattern": "SSSL",
+    },
+    "nanochat-d12": {
+        "n_layer": 12,
+        "n_head": 12,
+        "n_kv_head": 4,
+        "n_embd": 768,
+        "mlp_hidden": 3072,
+        "max_seq_len": 512,
+        "sliding_window": 128,
+        "mlp_type": "relu2",
+        "window_pattern": "SSSL",
+    },
 }
 
 
 @dataclass
 class KBInjectionPayload:
-    """All 4 KB injection channels + optional split-layer residual delta fed into upper layers."""
+    """All 5 KB injection channels + optional split-layer residual delta fed into upper layers."""
 
     # Optional direct residual delta added at the split layer (used by Engram / ProductKey baselines)
     split_residual_delta: torch.Tensor | None = None
@@ -209,6 +232,8 @@ class KBInjectionPayload:
     ffn_hyper_lora_fn: Callable[[int, torch.Tensor], torch.Tensor | None] | None = None
     # Channel 4: Full-lattice multi-layer control/steering vectors per upper layer: (B, T, D)
     control_deltas: dict[int, torch.Tensor] = field(default_factory=dict)
+    # Channel 5: Post-final_norm FWEM uncertainty-gated Memory-Token Reader: (h_final_norm, pre_logits) -> delta (B, T, D)
+    mtr_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None] | None = None
 
 
 class RotaryEmbedding(nn.Module):
@@ -529,7 +554,17 @@ class NanoTransformer(nn.Module):
         q_layer = int(self.config.query_layer or 0)
         for i in range(q_layer + 1, self.config.n_layer):
             x = self._run_layer(i, x, x0_eff, input_ids, cos, sin, kb=kb)
-        logits = self.lm_head(rms_norm(x)).float()
+        h_final = rms_norm(x)
+        pre_logits = self.lm_head(h_final).float()
+        # Channel 5: Post-final_norm FWEM uncertainty-gated Memory-Token Reader (exact 0 -> 0 on blank KB!)
+        if kb is not None and kb.mtr_fn is not None:
+            mtr_delta = kb.mtr_fn(h_final, pre_logits)
+            if mtr_delta is not None:
+                logits = self.lm_head((h_final + mtr_delta.to(device=h_final.device, dtype=h_final.dtype))).float()
+            else:
+                logits = pre_logits
+        else:
+            logits = pre_logits
         if self.config.logit_softcap > 0.0:
             cap = self.config.logit_softcap
             logits = cap * torch.tanh(logits / cap)

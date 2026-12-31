@@ -172,16 +172,18 @@ def test_all_four_injection_channels_gradient_flow_and_exact_blank_abstention() 
     doc_ids, cue_pos, end_pos = bench.encode_documents(bench.train_facts[:8])
     inp, tgt = bench.encode_queries(bench.train_facts[:8], style="paraphrase_eval")
 
-    # 1. Exact 0 -> 0 blank-KB abstention across all 4 channels
+    # 1. Exact 0 -> 0 blank-KB abstention across all 5 channels (incl. FWEM Memory-Token Reader!)
     model.eval()
     with torch.no_grad():
         out_blank = model(inp, blank_kb=True)
         raw_logits = model.backbone(inp)
     assert torch.equal(out_blank.logits, raw_logits)
     for k, val in out_blank.extras.items():
-        assert float(val.item()) == 0.0, f"Expected exact 0.0 blank delta for {k}, got {val.item()}"
+        if k.endswith("_norm"):
+            assert float(val.item()) == 0.0, f"Expected exact 0.0 blank delta for {k}, got {val.item()}"
+    assert "mtr_norm" in out_blank.extras
 
-    # 2. Gradient flow through ALL 4 injection channels + router + multi-query projector + LatticeSourceWriter
+    # 2. Gradient flow through ALL 5 injection channels + router + multi-query projector + LatticeSourceWriter
     model.train()
     ep_state = model.build_episodic_state(doc_ids, cue_pos, end_pos, pad_id=bench.tokenizer.pad_id)
     out = model(inp, tgt, kb_state=ep_state)
@@ -200,6 +202,18 @@ def test_all_four_injection_channels_gradient_flow_and_exact_blank_abstention() 
     # Channel 4: Full-lattice multi-layer control/steering projector
     assert model.control_projector.control_gates.grad is not None
     assert float(model.control_projector.control_gates.grad.abs().sum().item()) > 0.0
+    # Channel 5: Post-final_norm FWEM uncertainty-gated Memory-Token Reader (MTR)
+    assert model.memory_token_reader.mtr_gate.grad is not None
+    assert float(model.memory_token_reader.mtr_gate.grad.abs().sum().item()) > 0.0
+    assert model.memory_token_reader.out_proj.weight.grad is not None
+    assert float(model.memory_token_reader.out_proj.weight.grad.abs().sum().item()) > 0.0
+    # Verify per-channel ablation cleanly zeros out each individual channel
+    model.eval()
+    with torch.no_grad():
+        out_no_mtr = model(inp, kb_state=ep_state, disabled_channels=("memory_token_reader",))
+        assert float(out_no_mtr.extras["mtr_norm"].item()) == 0.0
+        out_no_ctrl = model(inp, kb_state=ep_state, disabled_channels=("control_vectors",))
+        assert float(out_no_ctrl.extras["control_norm"].item()) == 0.0
     # Upstream: MultiQueryLatticeProjector, SharedSimplexRouter, LatticeSourceWriter
     assert model.mq_projector.proj.weight.grad is not None
     assert float(model.mq_projector.proj.weight.grad.abs().sum().item()) > 0.0
@@ -269,6 +283,10 @@ def test_end_to_end_cli_showcase_and_text_shard_mode(tmp_path: Path) -> None:
     loaded = json.loads(out_json.read_text())
     assert set(loaded["head_to_head"].keys()) == {"NoKB", "Engram", "ProductKey", "NanoLattice"}
     assert loaded["counterfactual"]["blank_max_channel_delta"] == 0.0
+    assert "leave_one_out" in loaded["channel_ablation"]
+    assert set(loaded["channel_ablation"]["leave_one_out"].keys()) == {
+        "prefix_kv", "kv_edits", "ffn_hyperlora", "control_vectors", "memory_token_reader"
+    }
     assert loaded["seesaw"]["rollback_max_err"] < 1e-5
     assert "dag_pushdown_merge" in loaded["opaque_merge"]
     assert report["meta"]["preset"] == "micro"

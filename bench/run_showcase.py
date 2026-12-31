@@ -30,6 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from bench.baselines import (
+    ALL_KB_CHANNELS,
     BaseBenchModel,
     EngramBaseline,
     NanoLatticeModel,
@@ -113,6 +114,7 @@ def evaluate_queries(
     batch_size: int = 64,
     blank_kb: bool = False,
     swap_kb: bool = False,
+    disabled_channels: Sequence[str] | None = None,
     measure_latency: bool = False,
 ) -> dict[str, float]:
     """Evaluate answer-span factual NLL, token accuracy, exact-match answer accuracy, and latency."""
@@ -129,7 +131,12 @@ def evaluate_queries(
 
         # Warmup pass for clean GPU latency timing
         if measure_latency and total_seqs > 0:
-            _ = model(inp_all[: min(batch_size, total_seqs)], blank_kb=blank_kb, swap_kb=swap_kb)
+            _ = model(
+                inp_all[: min(batch_size, total_seqs)],
+                blank_kb=blank_kb,
+                swap_kb=swap_kb,
+                disabled_channels=disabled_channels,
+            )
             _sync_device(device)
 
         t0 = time.perf_counter()
@@ -139,7 +146,7 @@ def evaluate_queries(
             x = inp_all[start:end]
             y = tgt_all[start:end]
             with _autocast_ctx(device, amp_dt):
-                out = model(x, blank_kb=blank_kb, swap_kb=swap_kb)
+                out = model(x, blank_kb=blank_kb, swap_kb=swap_kb, disabled_channels=disabled_channels)
             logits = out.logits.float()
             mask = y != -100
             if bool(mask.any().item()):
@@ -265,6 +272,48 @@ def train_baseline_model(
     return {"final_train_loss": round(last_loss, 4), "step_ms": round(step_ms, 2)}
 
 
+def _large_scale_writer_catchup(
+    model: NanoLatticeModel,
+    doc_ids: torch.Tensor,
+    cue_pos: torch.Tensor,
+    end_pos: torch.Tensor,
+    *,
+    pad_id: int,
+    steps: int = 12,
+    sample_n: int = 128,
+) -> None:
+    """In-loop Phase 2 data-only Seesaw catch-up for 1B+ memory tables (zero dense clone!)."""
+    n_total = doc_ids.shape[0]
+    n_sub = min(n_total, int(sample_n))
+    perm = torch.randperm(n_total, device=doc_ids.device)[:n_sub]
+    d_sub, c_sub, e_sub = doc_ids[perm], cue_pos[perm], end_pos[perm]
+    with torch.no_grad():
+        h_cue, h_full = model.extract_source_spans(d_sub, c_sub, e_sub, pad_id=pad_id, detach_backbone=True)
+        h_cue = h_cue.detach()
+        h_full = h_full.detach()
+        probe_k, _ = model.source_writer(h_cue, h_full, mq_projector=model.mq_projector)
+        target_v = model.memory.read(probe_k).values.detach().float()
+    saved_req = {n: p.requires_grad for n, p in model.source_writer.named_parameters()}
+    for p in model.source_writer.parameters():
+        p.requires_grad_(True)
+    w_opt = torch.optim.AdamW(model.source_writer.parameters(), lr=5e-3, weight_decay=0.0)
+    was_train = model.source_writer.training
+    model.source_writer.train()
+    try:
+        for _ in range(max(1, int(steps))):
+            w_opt.zero_grad()
+            k_w, v_w = model.source_writer(h_cue, h_full, mq_projector=model.mq_projector)
+            loss = F.mse_loss(v_w.float(), target_v) + 2.0 * F.mse_loss(k_w.float(), probe_k.detach().float())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.source_writer.parameters(), 1.0)
+            w_opt.step()
+    finally:
+        if not was_train:
+            model.source_writer.eval()
+        for n, p in model.source_writer.named_parameters():
+            p.requires_grad_(saved_req[n])
+
+
 def train_nanolattice_model(
     model: NanoLatticeModel,
     bench: MultiDomainBenchmark,
@@ -279,8 +328,11 @@ def train_nanolattice_model(
     empty_call_prob: float = 0.15,
     swap_prob: float = 0.25,
     swap_margin: float = 2.5,
+    grad_accum: int = 1,
+    rebuild_every: int = 40,
+    disabled_channels: Sequence[str] | None = None,
 ) -> dict[str, float]:
-    """Train NanoLattice with ALL KB bells & whistles (4 channels, KB dropout, fact_swap, blank abstention, Muon)."""
+    """Train NanoLattice with ALL KB bells & whistles (5 channels, KB dropout, fact_swap, blank abstention, Muon)."""
     rng = random.Random(seed)
     model.to(device)
     model.train()
@@ -288,18 +340,20 @@ def train_nanolattice_model(
     amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     facts = bench.train_facts
     n_facts = len(facts)
+    accum = max(1, int(grad_accum))
 
     all_doc_ids, all_cue_pos, all_end_pos = bench.encode_documents(facts, device=device)
     pad_id = bench.tokenizer.pad_id
 
-    # Large-scale mode (e.g. 1B+ params / mmap): avoid allocating full dense fp32 episodic tables!
+    # Large-scale mode (e.g. 1B+ params / mmap): never allocate dense fp32 episodic tables;
+    # run true online 1B-100B+ Seesaw co-training (SparseNodeRMSUpdater + value supervision + periodic catch-up & rebuild)!
     large_scale_mode = (
         model.memory.config.total_value_params() > 64_000_000
         or bool(model.memory._mmap_tables)
     )
     if large_scale_mode:
         model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
-        sparse_updater = SparseNodeRMSUpdater(model.memory, lr=2e-2, anchor_weight=0.0, capture_anchor=False)
+        sparse_updater = SparseNodeRMSUpdater(model.memory, lr=2e-2, anchor_weight=0.01, capture_anchor=False)
     else:
         sparse_updater = None
 
@@ -309,107 +363,167 @@ def train_nanolattice_model(
     distractor_n = min(32, max(0, n_facts - batch_size))
 
     for step in range(steps):
-        opt.set_lr_scale(trapezoidal_lr_scale(step, steps))
-        # Sample unique batch facts so InfoNCE alignment & fact_swap always pair distinct entities
-        idx = rng.sample(range(n_facts), min(batch_size, n_facts))
-        batch_facts = [facts[i] for i in idx]
-        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
-        b_doc_ids = all_doc_ids[idx_t]
-        b_cue = all_cue_pos[idx_t]
-        b_end = all_end_pos[idx_t]
-
-        q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
+        lr_scale = trapezoidal_lr_scale(step, steps)
+        opt.set_lr_scale(lr_scale)
+        if large_scale_mode and step > 0 and rebuild_every > 0 and (step % rebuild_every == 0):
+            # True Seesaw catch-up: distill SparseNodeRMS memory improvements back into source_writer before wipe-rebuild!
+            _large_scale_writer_catchup(
+                model, all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, steps=12, sample_n=128
+            )
+            model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
 
         opt.zero_grad()
-        with _autocast_ctx(device, amp_dt):
-            if not large_scale_mode:
-                # Sample extra distractors from train_facts into the episodic lattice so routing stays sharp
-                if distractor_n > 0:
-                    idx_set = set(idx)
-                    pool = [j for j in range(n_facts) if j not in idx_set]
-                    d_idx = rng.sample(pool, min(distractor_n, len(pool)))
-                    d_t = torch.tensor(d_idx, dtype=torch.long, device=device)
-                    dist_ids, dist_cue, dist_end = all_doc_ids[d_t], all_cue_pos[d_t], all_end_pos[d_t]
+        step_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        step_loss_sum = 0.0
+
+        for _micro in range(accum):
+            # Sample unique batch facts so InfoNCE alignment & fact_swap always pair distinct entities
+            idx = rng.sample(range(n_facts), min(batch_size, n_facts))
+            batch_facts = [facts[i] for i in idx]
+            idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+            b_doc_ids = all_doc_ids[idx_t]
+            b_cue = all_cue_pos[idx_t]
+            b_end = all_end_pos[idx_t]
+
+            q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
+
+            with _autocast_ctx(device, amp_dt):
+                if not large_scale_mode:
+                    # Sample extra distractors from train_facts into the episodic lattice so routing stays sharp
+                    if distractor_n > 0:
+                        idx_set = set(idx)
+                        pool = [j for j in range(n_facts) if j not in idx_set]
+                        d_idx = rng.sample(pool, min(distractor_n, len(pool)))
+                        d_t = torch.tensor(d_idx, dtype=torch.long, device=device)
+                        dist_ids, dist_cue, dist_end = all_doc_ids[d_t], all_cue_pos[d_t], all_end_pos[d_t]
+                    else:
+                        dist_ids = dist_cue = dist_end = None
+
+                    # Differentiable episodic lattice write from raw source documents
+                    base_st = model.memory.blank_state(device=device, dtype=torch.float32)
+                    if dist_ids is not None:
+                        with torch.no_grad():
+                            dk, dv = model.encode_source_kv(dist_ids, dist_cue, dist_end, pad_id=pad_id)
+                        base_st = model.memory.write_functional(dk, dv, state=base_st, differentiable=False)
+                    w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
+                    ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
+                    leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
                 else:
-                    dist_ids = dist_cue = dist_end = None
+                    # Keep BOTH w_keys AND w_vals supervised in 1B+ mode so source_writer learns rich encodings!
+                    w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
+                    ep_state = None
+                    leaves = []
 
-                # Differentiable episodic lattice write from raw source documents
-                base_st = model.memory.blank_state(device=device, dtype=torch.float32)
-                if dist_ids is not None:
-                    with torch.no_grad():
-                        dk, dv = model.encode_source_kv(dist_ids, dist_cue, dist_end, pad_id=pad_id)
-                    base_st = model.memory.write_functional(dk, dv, state=base_st, differentiable=False)
-                w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
-                ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
-                leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
-            else:
-                if step > 0 and step % 40 == 0:
-                    model.ingest_documents(all_doc_ids, all_cue_pos, all_end_pos, pad_id=pad_id, clear_first=True)
-                w_keys, _ = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
-                ep_state = None
-                leaves = []
+                out_main = model(
+                    q_inp,
+                    q_tgt,
+                    kb_dropout=kb_dropout,
+                    blank_kb=False,
+                    swap_kb=False,
+                    kb_state=ep_state,
+                    sparse_leaves=leaves,
+                    disabled_channels=disabled_channels,
+                )
+                assert out_main.loss is not None
+                loss_total = out_main.loss + 0.05 * out_main.aux_loss
 
-            out_main = model(
-                q_inp,
-                q_tgt,
-                kb_dropout=kb_dropout,
-                blank_kb=False,
-                swap_kb=False,
-                kb_state=ep_state,
-                sparse_leaves=leaves,
-            )
-            assert out_main.loss is not None
-            loss_total = out_main.loss + 0.05 * out_main.aux_loss
+                # Cross-key walk separation (active in BOTH normal and 1B+ large-scale mode!)
+                if w_keys.shape[0] > 1:
+                    wk_flat = w_keys.reshape(-1, model.lattice_config.key_dim)
+                    w_walks = model.memory.router(wk_flat)  # (B, P, L, k)
+                    w_vec = F.normalize(w_walks.reshape(w_walks.shape[0], -1), dim=-1, eps=1e-6)
+                    gram_w = w_vec @ w_vec.T
+                    eye_w = torch.eye(gram_w.shape[0], device=gram_w.device, dtype=gram_w.dtype)
+                    loss_walk_sep = ((gram_w * (1.0 - eye_w)) ** 2).mean()
+                    loss_total = loss_total + 0.50 * loss_walk_sep
 
-            # Cross-key walk separation: prevents SharedSimplexRouter from ever collapsing distinct keys!
-            if not large_scale_mode and w_keys.shape[0] > 1:
-                wk_flat = w_keys.reshape(-1, model.lattice_config.key_dim)
-                w_walks = model.memory.router(wk_flat)  # (B, P, L, k)
-                w_vec = F.normalize(w_walks.reshape(w_walks.shape[0], -1), dim=-1, eps=1e-6)
-                gram_w = w_vec @ w_vec.T
-                eye_w = torch.eye(gram_w.shape[0], device=gram_w.device, dtype=gram_w.dtype)
-                loss_walk_sep = ((gram_w * (1.0 - eye_w)) ** 2).mean()
-                loss_total = loss_total + 0.50 * loss_walk_sep
+                # Dual-encoder write-key / read-key alignment (reuses multi_q -> zero extra backbone pass!)
+                multi_q_t = out_main.extras.get("multi_q")
+                if multi_q_t is not None:
+                    loss_align = _key_alignment_loss(multi_q_t, q_tgt, w_keys)
+                    loss_total = loss_total + 0.60 * loss_align
 
-            # Dual-encoder write-key / read-key alignment (reuses multi_q -> zero extra backbone pass!)
-            multi_q_t = out_main.extras.get("multi_q")
-            if multi_q_t is not None:
-                loss_align = _key_alignment_loss(multi_q_t, q_tgt, w_keys)
-                loss_total = loss_total + 0.60 * loss_align
+                # Value-space self-supervised token preservation + anti-collapse uniformity (active at 1B+ too!)
+                if w_vals.shape[0] > 1:
+                    loss_val_recon = model.value_span_recon_loss(w_vals, b_doc_ids, b_cue)
+                    wv_base = w_vals[:, 0, :] if w_vals.ndim == 3 else w_vals
+                    wv_u = F.normalize(wv_base.float(), dim=-1, eps=1e-6)
+                    gram_v = wv_u @ wv_u.T
+                    eye_v = torch.eye(gram_v.shape[0], device=gram_v.device, dtype=gram_v.dtype)
+                    loss_val_div = ((gram_v - eye_v) ** 2).mean()
+                    loss_total = loss_total + 0.50 * loss_val_recon + 0.15 * loss_val_div
 
-            # Value-space self-supervised token preservation + anti-collapse uniformity
-            if not large_scale_mode and w_vals.shape[0] > 1:
-                loss_val_recon = model.value_span_recon_loss(w_vals, b_doc_ids, b_cue)
-                wv_base = w_vals[:, 0, :] if w_vals.ndim == 3 else w_vals
-                wv_u = F.normalize(wv_base.float(), dim=-1, eps=1e-6)
-                gram_v = wv_u @ wv_u.T
-                eye_v = torch.eye(gram_v.shape[0], device=gram_v.device, dtype=gram_v.dtype)
-                loss_val_div = ((gram_v - eye_v) ** 2).mean()
-                loss_total = loss_total + 0.50 * loss_val_recon + 0.15 * loss_val_div
+                # Counterfactual fact_swap margin loss (forces genuine content-specific memory reading!)
+                if swap_prob > 0.0 and rng.random() < swap_prob:
+                    out_swap = model(
+                        q_inp,
+                        q_tgt,
+                        blank_kb=False,
+                        swap_kb=True,
+                        kb_state=ep_state,
+                        disabled_channels=disabled_channels,
+                    )
+                    assert out_swap.loss is not None
+                    swap_margin_loss = F.relu(float(swap_margin) - (out_swap.loss - out_main.loss.detach()))
+                    loss_total = loss_total + 0.25 * swap_margin_loss
 
-            # Counterfactual fact_swap margin loss (forces genuine content-specific memory reading!)
-            if swap_prob > 0.0 and rng.random() < swap_prob:
-                out_swap = model(q_inp, q_tgt, blank_kb=False, swap_kb=True, kb_state=ep_state)
-                assert out_swap.loss is not None
-                swap_margin_loss = F.relu(float(swap_margin) - (out_swap.loss - out_main.loss.detach()))
-                loss_total = loss_total + 0.25 * swap_margin_loss
+                # Blank-KB abstention training (empty_call_prob: keeps base LM well-calibrated at 0 -> 0!)
+                if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
+                    out_blank = model(q_inp, q_tgt, blank_kb=True, disabled_channels=disabled_channels)
+                    assert out_blank.loss is not None
+                    loss_total = loss_total + 0.15 * out_blank.loss
 
-            # Blank-KB abstention training (empty_call_prob: keeps base LM well-calibrated at 0 -> 0!)
-            if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
-                out_blank = model(q_inp, q_tgt, blank_kb=True)
-                assert out_blank.loss is not None
-                loss_total = loss_total + 0.15 * out_blank.loss
+            (loss_total / float(accum)).backward()
+            if leaves:
+                step_leaves.extend(leaves)
+            step_loss_sum += float(out_main.loss.detach().item())
 
-        loss_total.backward()
         opt.clip_grad_norm_(1.0)
         opt.step()
-        if sparse_updater is not None and leaves:
-            sparse_updater.step_leaves(leaves, lr_scale=trapezoidal_lr_scale(step, steps))
-        last_loss = float(out_main.loss.detach().item())
+        if sparse_updater is not None and step_leaves:
+            sparse_updater.step_leaves(step_leaves, lr_scale=lr_scale)
+        last_loss = step_loss_sum / float(accum)
 
     _sync_device(device)
     step_ms = ((time.perf_counter() - t_start) * 1000.0) / max(steps, 1)
-    return {"final_train_loss": round(last_loss, 4), "step_ms": round(step_ms, 2)}
+    return {"final_train_loss": round(last_loss, 4), "step_ms": round(step_ms, 2), "large_scale_mode": large_scale_mode}
+
+
+def run_channel_ablation(
+    model: NanoLatticeModel,
+    bench: MultiDomainBenchmark,
+    facts: Sequence[FactItem],
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Zero-retrain leave-one-channel-out ablation + live per-channel activation norms across all 5 channels."""
+    all_on = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device)
+    # Measure live per-channel peak norms on a populated batch
+    model.eval()
+    with torch.no_grad():
+        sample_inp, _ = bench.encode_queries(facts[: min(16, len(facts))], style="paraphrase_eval", device=device)
+        out_live = model(sample_inp, blank_kb=False)
+        live_norms = {
+            k: round(float(v.item()), 4)
+            for k, v in out_live.extras.items()
+            if k.endswith("_norm")
+        }
+
+    leave_one_out: dict[str, Any] = {}
+    for ch in ALL_KB_CHANNELS:
+        res = evaluate_queries(
+            model, bench, facts, style="paraphrase_eval", device=device, disabled_channels=(ch,)
+        )
+        leave_one_out[ch] = {
+            **res,
+            "nll_delta_when_dropped": round(res["nll"] - all_on["nll"], 4),
+            "em_delta_when_dropped": round(res["exact_acc"] - all_on["exact_acc"], 4),
+        }
+    return {
+        "all_5_channels": all_on,
+        "live_channel_norms": live_norms,
+        "leave_one_out": leave_one_out,
+    }
 
 
 def run_counterfactual_and_blank_check(
@@ -419,7 +533,7 @@ def run_counterfactual_and_blank_check(
     *,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Part 3: Verify Matched vs Swapped vs Blank KB NLL + exact 0 -> 0 across all 4 channels."""
+    """Part 3: Verify Matched vs Swapped vs Blank KB NLL + exact 0 -> 0 across all 5 channels."""
     doc_ids, cue_pos, end_pos = bench.encode_documents(facts, device=device)
     model.ingest_documents(doc_ids, cue_pos, end_pos, pad_id=bench.tokenizer.pad_id, clear_first=True)
 
@@ -427,14 +541,15 @@ def run_counterfactual_and_blank_check(
     swapped = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device, blank_kb=False, swap_kb=True)
     blank = evaluate_queries(model, bench, facts, style="paraphrase_eval", device=device, blank_kb=True, swap_kb=False)
 
-    # Exact bit-level 0 -> 0 check across all 4 injection channels on blank KB
+    # Exact bit-level 0 -> 0 check across all 5 injection channels on blank KB
     model.eval()
     with torch.no_grad():
         sample_inp, _ = bench.encode_queries(facts[: min(8, len(facts))], style="exact", device=device)
         out_blank = model(sample_inp, blank_kb=True)
         out_raw_bb = model.backbone(sample_inp)
         max_logit_diff = float((out_blank.logits.float() - out_raw_bb.float()).abs().max().item())
-        max_channel_delta = max(float(v.item()) for v in out_blank.extras.values()) if out_blank.extras else 0.0
+        norm_vals = [float(v.item()) for k, v in out_blank.extras.items() if k.endswith("_norm")]
+        max_channel_delta = max(norm_vals) if norm_vals else 0.0
 
     return {
         "matched": matched,
@@ -517,7 +632,15 @@ def run_seesaw_cycle(
         target_total = m_star_ro.values.detach().float().clone()
         target_levels = [lv.detach().float().clone() for lv in m_star_ro.level_values]
         m_star_probe = model.memory.read(probe_k).values.detach().float().clone()
-    m_star_snapshot = model.memory.clone_detached()
+
+    large_scale_mode = (
+        model.memory.config.total_value_params() > 64_000_000
+        or bool(model.memory._mmap_tables)
+    )
+    if not large_scale_mode:
+        m_star_snapshot = model.memory.clone_detached()
+    else:
+        m_star_snapshot = None
 
     # Verify O(U) rollback via restore_anchor() -> exact restoration to M_0!
     restored_rows = updater.restore_anchor()
@@ -525,18 +648,15 @@ def run_seesaw_cycle(
         rollback_ro = model.memory.read(probe_k).values.detach()
         rollback_max_err = float((rollback_ro - m0_readout).abs().max().item())
 
-    # Restore M* reference memory
-    model.memory.load_memory_state(m_star_snapshot.current_state())
+    # Restore M* reference memory when needed (in large-scale mode we already captured target_total / m_star_probe!)
+    if m_star_snapshot is not None:
+        model.memory.load_memory_state(m_star_snapshot.current_state())
 
     # --- Phase 2: Data-Only LatticeSourceWriter Multi-Level Catch-Up & Wipe-Regen ---
     for p in model.source_writer.parameters():
         p.requires_grad_(True)
     writer_opt = torch.optim.AdamW(model.source_writer.parameters(), lr=8e-3, weight_decay=0.0)
 
-    large_scale_mode = (
-        model.memory.config.total_value_params() > 64_000_000
-        or bool(model.memory._mmap_tables)
-    )
     model.source_writer.train()
     for _ in range(phase2_steps):
         writer_opt.zero_grad()
@@ -660,8 +780,9 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
     depths = _parse_depths(args.mem_depths)
     mem_dtype = _normalize_mem_dtype(args.mem_dtype)
 
-    val_dim = args.value_dim if args.value_dim is not None else min(128, lm_cfg.n_embd)
-    key_dim = min(128, lm_cfg.n_embd)
+    val_dim = args.value_dim if args.value_dim is not None else min(256, lm_cfg.n_embd)
+    key_dim = args.key_dim if args.key_dim is not None else min(256, lm_cfg.n_embd)
+    router_hidden = args.router_hidden_dim if args.router_hidden_dim is not None else min(2048, max(512, lm_cfg.n_embd * 2))
 
     models: dict[str, BaseBenchModel] = {
         "NoKB": NoKBModel(lm_cfg),
@@ -673,9 +794,15 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
                 key_dim=key_dim,
                 value_dim=val_dim,
                 simplex_dim=16,
-                num_paths=8,
+                num_paths=args.num_paths,
+                step_top_k=args.step_top_k,
                 dyadic_depths=depths,
+                router_hidden_dim=router_hidden,
+                router_num_layers=2,
+                state_conditioned_router=True,
                 dtype=mem_dtype,
+                offload_min_depth=args.offload_min_depth,
+                mmap_dir=args.mmap_dir,
                 seed=args.seed,
             ),
             num_queries=args.num_queries,
@@ -693,20 +820,40 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
         m.to(device)
         m.train()
         opt = build_muon_adamw(m, muon_lr=args.muon_lr, adamw_lr=args.lr)
+        large_scale_mode = isinstance(m, NanoLatticeModel) and (
+            m.memory.config.total_value_params() > 64_000_000 or bool(m.memory._mmap_tables)
+        )
+        sparse_updater = (
+            SparseNodeRMSUpdater(m.memory, lr=2e-2, anchor_weight=0.01, capture_anchor=False)
+            if large_scale_mode and isinstance(m, NanoLatticeModel)
+            else None
+        )
+        if isinstance(m, NanoLatticeModel) and (large_scale_mode or args.corpus_chunks > 0):
+            c_chunks = shard.sample_corpus_chunks("train", max(64, args.corpus_chunks), rng, device=device)
+            m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
         t0 = time.perf_counter()
         for step in range(args.steps):
-            opt.set_lr_scale(trapezoidal_lr_scale(step, args.steps))
+            lr_s = trapezoidal_lr_scale(step, args.steps)
+            opt.set_lr_scale(lr_s)
             prev_c, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
             opt.zero_grad()
+            leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = [] if large_scale_mode else None
             with _autocast_ctx(device, amp_dt):
                 if isinstance(m, NanoLatticeModel):
-                    h_prev = m.backbone.encode_hidden(prev_c)
-                    mid_i = prev_c.shape[1] // 2
-                    wk, wv = m.source_writer(h_prev[:, :mid_i].mean(dim=1), h_prev[:, mid_i:].mean(dim=1))
-                    ep_st = m.memory.write_functional(
-                        wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=True
-                    )
-                    out = m(inp, tgt, kb_dropout=0.1, kb_state=ep_st)
+                    if not large_scale_mode:
+                        h_prev = m.backbone.encode_hidden(prev_c)
+                        mid_i = prev_c.shape[1] // 2
+                        wk, wv = m.source_writer(
+                            h_prev[:, :mid_i].mean(dim=1),
+                            h_prev[:, mid_i:].mean(dim=1),
+                            mq_projector=m.mq_projector,
+                        )
+                        ep_st = m.memory.write_functional(
+                            wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=True
+                        )
+                        out = m(inp, tgt, kb_dropout=0.1, kb_state=ep_st)
+                    else:
+                        out = m(inp, tgt, kb_dropout=0.1, sparse_leaves=leaves)
                     assert out.loss is not None
                     loss = out.loss + 0.05 * out.aux_loss
                 else:
@@ -716,24 +863,36 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
             loss.backward()
             opt.clip_grad_norm_(1.0)
             opt.step()
+            if sparse_updater is not None and leaves:
+                sparse_updater.step_leaves(leaves, lr_scale=lr_s)
         _sync_device(device)
         step_ms = ((time.perf_counter() - t0) * 1000.0) / max(args.steps, 1)
 
         m.eval()
         val_rng = random.Random(args.seed + 999)
+        if isinstance(m, NanoLatticeModel) and (large_scale_mode or args.corpus_chunks > 0):
+            v_chunks = shard.sample_corpus_chunks("val", max(64, args.corpus_chunks), val_rng, device=device)
+            m.ingest_documents(v_chunks, pad_id=-1, clear_first=True)
         val_losses: list[float] = []
         with torch.no_grad():
             for _ in range(16):
                 prev_c, inp, tgt = shard.sample_batch("val", args.batch_size, val_rng, device=device)
                 with _autocast_ctx(device, amp_dt):
                     if isinstance(m, NanoLatticeModel):
-                        h_prev = m.backbone.encode_hidden(prev_c)
-                        mid_i = prev_c.shape[1] // 2
-                        wk, wv = m.source_writer(h_prev[:, :mid_i].mean(dim=1), h_prev[:, mid_i:].mean(dim=1))
-                        ep_st = m.memory.write_functional(
-                            wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=False
-                        )
-                        out = m(inp, tgt, kb_state=ep_st)
+                        if not large_scale_mode:
+                            h_prev = m.backbone.encode_hidden(prev_c)
+                            mid_i = prev_c.shape[1] // 2
+                            wk, wv = m.source_writer(
+                                h_prev[:, :mid_i].mean(dim=1),
+                                h_prev[:, mid_i:].mean(dim=1),
+                                mq_projector=m.mq_projector,
+                            )
+                            ep_st = m.memory.write_functional(
+                                wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=False
+                            )
+                            out = m(inp, tgt, kb_state=ep_st)
+                        else:
+                            out = m(inp, tgt)
                     else:
                         out = m(inp, tgt)
                 assert out.loss is not None
@@ -793,6 +952,24 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         f"max channel delta `{cf['blank_max_channel_delta']:.2e}` | max logit diff vs bare backbone `{cf['blank_max_logit_diff']:.2e}`"
     )
     lines.append("")
+
+    # Part 3B: Per-Channel Ablation (All 5 Injection Channels)
+    if "channel_ablation" in report:
+        ab = report["channel_ablation"]
+        all5 = ab["all_5_channels"]
+        lines.append("## 2b. Leave-One-Channel-Out Ablation (All 5 KB Injection Channels)")
+        lines.append(
+            f"All 5 channels active: NLL `{all5['nll']:.4f}` (EM `{all5['exact_acc'] * 100:.1f}%`) | "
+            f"Live norms: `{ab['live_channel_norms']}`"
+        )
+        lines.append("| Dropped Channel | Paraphrase NLL (EM) | NLL Delta | EM Delta |")
+        lines.append("|---|---:|---:|---:|")
+        for ch, row in ab["leave_one_out"].items():
+            lines.append(
+                f"| without `{ch}` | {row['nll']:.4f} ({row['exact_acc'] * 100:.1f}%) | "
+                f"{row['nll_delta_when_dropped']:+.4f} | {row['em_delta_when_dropped'] * 100:+.1f}% |"
+            )
+        lines.append("")
 
     # Part 4: 2-Phase Seesaw Cycle
     ss = report["seesaw"]
@@ -857,18 +1034,23 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
     depths = _parse_depths(args.mem_depths)
     mem_dtype = _normalize_mem_dtype(args.mem_dtype)
     val_dim = args.value_dim if args.value_dim is not None else min(128, lm_cfg.n_embd)
-    key_dim = min(128, lm_cfg.n_embd)
+    key_dim = args.key_dim if args.key_dim is not None else min(256, lm_cfg.n_embd)
+    router_hidden = args.router_hidden_dim if args.router_hidden_dim is not None else min(2048, max(512, lm_cfg.n_embd * 2))
+    disabled_ch = tuple(c.strip() for c in args.disable_channels.split(",") if c.strip()) if args.disable_channels else None
 
     lattice_cfg = LatticeConfig(
         key_dim=key_dim,
         value_dim=val_dim,
         simplex_dim=16,
-        num_paths=8,
+        num_paths=args.num_paths,
+        step_top_k=args.step_top_k,
         dyadic_depths=depths,
-        router_hidden_dim=min(512, max(256, lm_cfg.n_embd * 2)),
+        router_hidden_dim=router_hidden,
         router_num_layers=2,
         state_conditioned_router=True,
         dtype=mem_dtype,
+        offload_min_depth=args.offload_min_depth,
+        mmap_dir=args.mmap_dir,
         seed=args.seed,
     )
 
@@ -887,6 +1069,8 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
         hyper_lora_rank=args.hyper_lora_rank,
         seed=args.seed,
     )
+    if args.compile and hasattr(torch, "compile"):
+        nano_lattice.backbone = torch.compile(nano_lattice.backbone)  # type: ignore[assignment]
     models["NanoLattice"] = nano_lattice
 
     head_to_head: dict[str, Any] = {}
@@ -907,16 +1091,25 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
                 adamw_lr=args.lr,
                 device=device,
                 seed=args.seed,
+                grad_accum=args.grad_accum,
+                rebuild_every=args.rebuild_every,
+                disabled_channels=disabled_ch,
             )
             # Evaluate on full Train Fact Bank built purely from raw source documents via write_two_pass
             model.ingest_documents(train_doc_ids, train_cue, train_end, pad_id=pad_id, clear_first=True)
-            exact_res = evaluate_queries(model, bench, eval_train_facts, style="exact", device=device)
+            exact_res = evaluate_queries(model, bench, eval_train_facts, style="exact", device=device, disabled_channels=disabled_ch)
             para_res = evaluate_queries(
-                model, bench, eval_train_facts, style="paraphrase_eval", device=device, measure_latency=True
+                model,
+                bench,
+                eval_train_facts,
+                style="paraphrase_eval",
+                device=device,
+                disabled_channels=disabled_ch,
+                measure_latency=True,
             )
             # Zero-retrain Hot-Swap: wipe lattice & load brand-new unseen facts with FROZEN weights!
             model.ingest_documents(hs_doc_ids, hs_cue, hs_end, pad_id=pad_id, clear_first=True)
-            hs_res = evaluate_queries(model, bench, bench.hotswap_facts, style="paraphrase_eval", device=device)
+            hs_res = evaluate_queries(model, bench, bench.hotswap_facts, style="paraphrase_eval", device=device, disabled_channels=disabled_ch)
         else:
             train_stats = train_baseline_model(
                 model,
@@ -946,6 +1139,9 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
     print("[bench] Running Part 3: Counterfactual fact_swap & Blank-KB verification ...", flush=True)
     cf_res = run_counterfactual_and_blank_check(nano_lattice, bench, eval_train_facts, device=device)
 
+    print("[bench] Running Part 3b: Per-channel leave-one-out ablation (all 5 channels) ...", flush=True)
+    ablation_res = run_channel_ablation(nano_lattice, bench, eval_train_facts, device=device)
+
     print("[bench] Running Part 4: 2-Phase Data-Reproducible Seesaw Cycle ...", flush=True)
     seesaw_res = run_seesaw_cycle(
         nano_lattice,
@@ -966,18 +1162,25 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
             "device": str(device),
             "steps": args.steps,
             "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
             "n_layer": lm_cfg.n_layer,
             "n_embd": lm_cfg.n_embd,
             "window_pattern": lm_cfg.window_pattern,
             "mem_depths": list(depths),
+            "key_dim": key_dim,
             "value_dim": val_dim,
+            "num_paths": args.num_paths,
+            "step_top_k": args.step_top_k,
+            "router_hidden_dim": router_hidden,
             "mem_dtype": mem_dtype,
+            "offload_min_depth": args.offload_min_depth,
             "num_queries": args.num_queries,
             "hyper_lora_rank": args.hyper_lora_rank,
             "seed": args.seed,
         },
         "head_to_head": head_to_head,
         "counterfactual": cf_res,
+        "channel_ablation": ablation_res,
         "seesaw": seesaw_res,
         "opaque_merge": merge_res,
     }
@@ -998,13 +1201,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default="auto", help="cuda | cpu | auto")
     ap.add_argument("--steps", type=int, default=350)
     ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps")
     ap.add_argument("--muon-lr", type=float, default=2e-2)
     ap.add_argument("--lr", type=float, default=3e-3, help="AdamW base LR")
     ap.add_argument("--mem-dtype", default="bf16", help="fp32 | bf16 | fp16 | int8 | int4")
     ap.add_argument("--mem-depths", default="2,3,4,5,6,7", help="Comma-separated consecutive DAG depths (e.g. 2,3,4,5,6,7,8)")
-    ap.add_argument("--value-dim", type=int, default=None, help="Lattice value_dim (default: min(128, n_embd); up to 1024+ for 1B+ params)")
+    ap.add_argument("--key-dim", type=int, default=None, help="Lattice key_dim (default: min(256, n_embd))")
+    ap.add_argument("--value-dim", type=int, default=None, help="Lattice value_dim (default: min(128, n_embd); up to 1536-4096 for 1B-100B+ params)")
+    ap.add_argument("--num-paths", type=int, default=8, help="Curved walks per query (default 8; scale to 16)")
+    ap.add_argument("--step-top-k", type=int, default=2, help="Per-step simplex branching (2 or 3)")
+    ap.add_argument("--router-hidden-dim", type=int, default=None, help="State-conditioned router width (default: min(2048, max(512, 2*n_embd)))")
+    ap.add_argument("--offload-min-depth", type=int, default=None, help="Optional depth >= which tables offload to disk mmap for 10B-100B+ scale")
+    ap.add_argument("--mmap-dir", default=None, help="Optional directory for tiered disk mmap tables")
     ap.add_argument("--num-queries", type=int, default=4)
     ap.add_argument("--hyper-lora-rank", type=int, default=16)
+    ap.add_argument("--rebuild-every", type=int, default=40, help="Steps between online Seesaw writer catch-up & 2-pass rebuild in 1B+ mode")
+    ap.add_argument("--disable-channels", default="", help="Comma-separated channels to ablate (prefix_kv,kv_edits,ffn_hyperlora,control_vectors,memory_token_reader)")
+    ap.add_argument("--compile", action="store_true", help="Enable torch.compile on the NanoChat backbone")
     ap.add_argument("--n-train-facts", type=int, default=1280)
     ap.add_argument("--n-hotswap-facts", type=int, default=192)
     ap.add_argument("--n-seesaw-facts", type=int, default=96)
@@ -1012,6 +1225,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seesaw-phase1-steps", type=int, default=24)
     ap.add_argument("--seesaw-phase2-steps", type=int, default=60)
     ap.add_argument("--text-file", default=None, help="Optional plain-text / .npy / .bin / .pt shard for Task Suite B real-text LM mode")
+    ap.add_argument("--corpus-chunks", type=int, default=0, help="Optional number of persistent corpus chunks to ingest into the lattice in --text-file mode")
     ap.add_argument("--skip-baselines", action="store_true", help="Skip NoKB/Engram/ProductKey for fast NanoLattice iteration")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-json", default=None, help="Optional path to write machine-readable JSON results")

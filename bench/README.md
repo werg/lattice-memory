@@ -11,12 +11,12 @@ Every comparison arm shares the **exact same 2026 `karpathy/nanochat` leaderboar
 
 ## Module Layout
 
-- [`bench/nano_lm.py`](nano_lm.py) — 2026 NanoChat tiny Transformer backbone (`micro`, `tiny`, `small`, `nanochat-small`), 4-channel KB injection hooks, and `MuonAdamW`.
+- [`bench/nano_lm.py`](nano_lm.py) — 2026 NanoChat tiny Transformer backbone (`micro`, `tiny`, `small`, `nanochat-small`, `medium` / `nanochat-d12`), 5-channel KB injection hooks, and `MuonAdamW`.
 - [`bench/baselines.py`](baselines.py) — Head-to-head comparison arms on the exact same backbone:
   - `NoKBModel`: Dense 2026 NanoChat baseline.
   - `EngramBaseline`: DeepSeek Conditional Memory style O(1) multi-head hashed bigram + trigram table lookup with context-aware sigmoid gating + causal depthwise conv1d.
   - `ProductKeyBaseline`: Meta FAIR Memory Layers at Scale style flat 2-factor (`sqrt(C) x sqrt(C)`) product-key top-k lookup with SwiGLU-gated value sum.
-  - `NanoLatticeModel`: Full `werg/lattice-memory` (`DifferentiableLatticeMemory`, `k=16` consecutive DAG, state-conditioned residual `SharedSimplexRouter`, `Q=4` `MultiQueryLatticeProjector`, rich `Q * (L + P)` slots, all 4 injection channels with note-count sink normalization, plus trainable `LatticeSourceWriter` MLP).
+  - `NanoLatticeModel`: Full `werg/lattice-memory` (`DifferentiableLatticeMemory`, `k=16` consecutive DAG, state-conditioned residual `SharedSimplexRouter`, `Q=4` `MultiQueryLatticeProjector`, rich `Q * (L + P)` slots, **all 5 injection channels** — Direct KV prefix, pre-RoPE KV edits, FFN HyperLoRA, full-lattice control vectors, and post-`final_norm` FWEM uncertainty-gated Memory-Token Reader — with note-count sink normalization and trainable `LatticeSourceWriter` MLP).
 - [`bench/tasks.py`](tasks.py) — Multi-domain offline benchmark (Domain A Science, Domain B API Specs, Domain C 2-Hop Relations) with strict train/eval paraphrase separation + unseen Hot-Swap, Seesaw, and Expert A/B splits, plus `TextShardBenchmark` for real-text LM shards.
 - [`bench/run_showcase.py`](run_showcase.py) — Complete 5-part runner outputting Markdown tables and `--out-json`.
 
@@ -38,18 +38,23 @@ python -m bench.run_showcase \
 python -m bench.run_showcase --preset micro --device cpu --steps 60
 ```
 
-### 3. Scale External Lattice Memory to `1B+` Parameters
+### 3. Scale External Lattice Memory to `1B–10B+` Parameters (`int4` + Optional Tiered Disk `mmap`)
 
-Because `DifferentiableLatticeMemory` stores contiguous exact dense tables (`bf16`/`int8`/`int4`) with zero hashing and supports `SparseNodeRMSUpdater` working-set updates, you can scale external stored memory beyond **1.1B parameters** (`735,454` nodes × `1536` dim = `1.13B` params, **~565 MB in INT4!**) directly from the CLI:
+Because `DifferentiableLatticeMemory` stores contiguous exact dense tables (`bf16`/`int8`/`int4` + tiered `mmap`) with zero hashing and `train_nanolattice_model` runs true online Seesaw co-training (`SparseNodeRMSUpdater` + value supervision + periodic writer catch-up & 2-pass rebuild), you can scale external stored memory beyond **1.13B parameters** (`735,454` nodes × `1536` dim = `1.13B` params, **~565 MB in INT4!**) directly from the CLI:
 
 ```bash
 python -m bench.run_showcase \
-  --preset tiny \
+  --preset small \
   --device cuda \
   --mem-depths 2,3,4,5,6,7,8 \
+  --key-dim 256 \
   --value-dim 1536 \
+  --num-paths 16 \
+  --step-top-k 3 \
+  --hyper-lora-rank 32 \
   --mem-dtype int4 \
-  --steps 200 \
+  --n-train-facts 4096 \
+  --steps 300 \
   --skip-baselines
 ```
 
