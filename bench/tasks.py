@@ -146,7 +146,10 @@ class BenchTokenizer:
         return self.tok_to_id[tok]
 
     def tokenize(self, text: str) -> list[str]:
-        return re.findall(r"[A-Za-z0-9_/]+|=>|::|->|[|:,.;?\[\]()\-]", text)
+        return re.findall(
+            r"(?:/[A-Za-z0-9_]+)+|//|==|!=|<=|>=|=>|::|->|[A-Za-z0-9_]+|[|:,.;?\[\]()\-+*%/=<>]",
+            text,
+        )
 
     def fit_texts(self, texts: Sequence[str]) -> None:
         for txt in texts:

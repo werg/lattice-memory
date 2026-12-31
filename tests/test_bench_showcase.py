@@ -478,8 +478,12 @@ def test_two_stage_iterative_kb_reads_hindsight_opsd_and_capability_frontier(tmp
         and float(m2.mq_projector_stage2.proj.weight.grad.abs().sum().item()) > 0.0
     )
 
-    # 2. Verify executable Python & structured Knowledge-Work verifiers
-    fb = CapabilityFrontierBenchmark(n_train_tasks=20, n_eval_tasks=10, n_transfer_tasks=10, seed=7)
+    # 2. Verify executable Python & structured Knowledge-Work verifiers + 100% lossless tokenizer round-trip!
+    fb = CapabilityFrontierBenchmark(n_train_tasks=40, n_eval_tasks=20, n_transfer_tasks=20, seed=7)
+    for t in fb.train_tasks:
+        rt = fb.tokenizer.decode(fb.tokenizer.encode(t.target_solution, add_bos=False, add_eos=False))
+        ok_rt, r_rt = verify_prediction(t, rt)
+        assert ok_rt, f"Tokenizer roundtrip broke {t.family} {t.target_solution!r} -> {rt!r} ({r_rt})"
     code_task = next(t for t in fb.train_tasks if t.verifier_kind == "python_exec")
     kw_task = next(t for t in fb.train_tasks if t.family == "kw_multihop")
     assert len(kw_task.source_docs) == 3  # true 3-hop chain across 3 separate docs!
