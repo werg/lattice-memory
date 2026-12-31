@@ -862,29 +862,54 @@ def run_opaque_merge_demo(
         hidden_dim=min(256, max(128, model.lattice_config.value_dim)),
     ).to(device)
     if residual_merger_steps > 0 and bench.merge_train_a_facts and bench.merge_train_b_facts:
-        tr_doc_a, tr_cue_a, tr_end_a = bench.encode_documents(bench.merge_train_a_facts, device=device)
-        tr_doc_b, tr_cue_b, tr_end_b = bench.encode_documents(bench.merge_train_b_facts, device=device)
-        tr_mem_a = model.memory.clone_detached(blank=True)
-        tr_mem_b = model.memory.clone_detached(blank=True)
-        model.ingest_documents(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, clear_first=True, target_memory=tr_mem_a)
-        model.ingest_documents(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, clear_first=True, target_memory=tr_mem_b)
+        # Build multiple diverse sub-sampled overlapping pairs so ResidualLatticeMerger generalizes zero-shot
+        # instead of memorizing a single static pair of colliding nodes!
+        m_rng = random.Random(1337)
+        pair_caches: list[tuple[Any, Any, torch.Tensor, torch.Tensor]] = []
+        n_a = len(bench.merge_train_a_facts)
+        n_b = len(bench.merge_train_b_facts)
+        n_pairs = 6 if min(n_a, n_b) >= 12 else 2
+        for p_idx in range(n_pairs):
+            if p_idx == 0:
+                sub_a = list(bench.merge_train_a_facts)
+                sub_b = list(bench.merge_train_b_facts)
+            else:
+                ka_n = max(4, int(round(n_a * m_rng.uniform(0.55, 0.85))))
+                kb_n = max(4, int(round(n_b * m_rng.uniform(0.55, 0.85))))
+                sub_a = m_rng.sample(bench.merge_train_a_facts, ka_n)
+                sub_b = m_rng.sample(bench.merge_train_b_facts, kb_n)
+            tr_doc_a, tr_cue_a, tr_end_a = bench.encode_documents(sub_a, device=device)
+            tr_doc_b, tr_cue_b, tr_end_b = bench.encode_documents(sub_b, device=device)
+            tr_mem_a = model.memory.clone_detached(blank=True)
+            tr_mem_b = model.memory.clone_detached(blank=True)
+            model.ingest_documents(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, clear_first=True, target_memory=tr_mem_a)
+            model.ingest_documents(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, clear_first=True, target_memory=tr_mem_b)
+            with torch.no_grad():
+                tr_ka, _ = model.encode_source_kv(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, detach_backbone=True)
+                tr_kb, _ = model.encode_source_kv(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, detach_backbone=True)
+                tr_ref_a = tr_mem_a.read(tr_ka).values.detach().float()
+                tr_ref_b = tr_mem_b.read(tr_kb).values.detach().float()
+                all_tr_k = torch.cat([tr_ka.reshape(-1, tr_ka.shape[-1]), tr_kb.reshape(-1, tr_kb.shape[-1])], dim=0)
+                all_tr_ref = torch.cat([tr_ref_a.reshape(-1, tr_ref_a.shape[-1]), tr_ref_b.reshape(-1, tr_ref_b.shape[-1])], dim=0)
+            base_m, base_levels = merger.prepare_overlay_base(tr_mem_a, tr_mem_b)
+            pair_caches.append((base_m, base_levels, all_tr_k, all_tr_ref))
 
-        with torch.no_grad():
-            tr_ka, _ = model.encode_source_kv(tr_doc_a, tr_cue_a, tr_end_a, pad_id=pad_id, detach_backbone=True)
-            tr_kb, _ = model.encode_source_kv(tr_doc_b, tr_cue_b, tr_end_b, pad_id=pad_id, detach_backbone=True)
-            tr_ref_a = tr_mem_a.read(tr_ka).values.detach().float()
-            tr_ref_b = tr_mem_b.read(tr_kb).values.detach().float()
-            all_tr_k = torch.cat([tr_ka.reshape(-1, tr_ka.shape[-1]), tr_kb.reshape(-1, tr_kb.shape[-1])], dim=0)
-            all_tr_ref = torch.cat([tr_ref_a.reshape(-1, tr_ref_a.shape[-1]), tr_ref_b.reshape(-1, tr_ref_b.shape[-1])], dim=0)
-
-        m_opt = torch.optim.AdamW(merger.parameters(), lr=3e-3, weight_decay=1e-4)
-        base_m, base_levels = merger.prepare_overlay_base(tr_mem_a, tr_mem_b)
+        m_opt = torch.optim.AdamW(merger.parameters(), lr=8e-4, weight_decay=1e-2)
         merger.train()
-        for _ in range(int(residual_merger_steps)):
+        for step_m in range(int(residual_merger_steps)):
+            base_m, base_levels, all_tr_k, all_tr_ref = pair_caches[step_m % len(pair_caches)]
             m_opt.zero_grad()
             ov = merger.compute_overlay_from_base(base_levels)
             pred = base_m.read(all_tr_k, sparse_overlay=ov).values.float()
-            loss_m = F.mse_loss(pred, all_tr_ref) + 0.5 * (1.0 - F.cosine_similarity(pred, all_tr_ref, dim=-1)).mean()
+            delta_pen = sum(
+                (dv.square().mean() for dv in ov.delta_val_sums if dv.numel() > 0),
+                torch.zeros((), device=device),
+            )
+            loss_m = (
+                F.mse_loss(pred, all_tr_ref)
+                + 0.5 * (1.0 - F.cosine_similarity(pred, all_tr_ref, dim=-1)).mean()
+                + 1e-2 * delta_pen
+            )
             loss_m.backward()
             torch.nn.utils.clip_grad_norm_(merger.parameters(), 1.0)
             m_opt.step()

@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 HF_DATASET_PRESETS: dict[str, tuple[str, str]] = {
-    "climbmix": ("karpathy/climbmix-400b-shuffle", "data/shard_00000.parquet"),
+    "climbmix": ("karpathy/climbmix-400b-shuffle", "shard_00000.parquet"),
     "fineweb-edu": ("HuggingFaceFW/fineweb-edu", "sample/10BT/000_00000.parquet"),
     "fineweb": ("HuggingFaceFW/fineweb", "sample/10BT/000_00000.parquet"),
 }
@@ -65,12 +65,24 @@ def fetch_hf_text_shard(
 
     local_cache = Path(cache_dir) if cache_dir is not None else (Path.home() / ".cache" / "lattice-memory" / "shards")
     local_cache.mkdir(parents=True, exist_ok=True)
-    path_str = hf_hub_download(
-        repo_id=repo_id,
-        filename=filename,
-        repo_type="dataset",
-        local_dir=str(local_cache / repo_id.replace("/", "__")),
-    )
+    try:
+        path_str = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            repo_type="dataset",
+            local_dir=str(local_cache / repo_id.replace("/", "__")),
+        )
+    except Exception:
+        api = HfApi()
+        files = [f for f in api.list_repo_files(repo_id=repo_id, repo_type="dataset") if f.endswith(".parquet")]
+        if not files:
+            raise
+        path_str = hf_hub_download(
+            repo_id=repo_id,
+            filename=sorted(files)[0],
+            repo_type="dataset",
+            local_dir=str(local_cache / repo_id.replace("/", "__")),
+        )
     return Path(path_str)
 
 
