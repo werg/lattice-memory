@@ -1083,6 +1083,17 @@ class DifferentiableLatticeMemory(nn.Module):
                 continue
             self.mass_table(lvl).copy_(src_m.to(dtype=torch.float32))
             src_sc = state.val_scales[lvl] if lvl < len(state.val_scales) else None
+            dst_v = self.val_sum_table(lvl)
+            sc_dst = self.val_scale_table(lvl)
+            if (
+                src_v.dtype == dst_v.dtype
+                and src_v.shape == dst_v.shape
+                and ((sc_dst is None and src_sc is None) or (sc_dst is not None and src_sc is not None))
+            ):
+                dst_v.copy_(src_v)
+                if sc_dst is not None and src_sc is not None:
+                    sc_dst.copy_(src_sc)
+                continue
             if src_v.dtype == torch.uint8 and src_sc is not None:
                 v32 = dequantize_int4_rows(src_v, src_sc, self.config.value_dim)
             elif src_v.dtype == torch.int8 and src_sc is not None:
@@ -1091,18 +1102,16 @@ class DifferentiableLatticeMemory(nn.Module):
                 v32 = src_v.float()
             if self.config.is_int4:
                 q, sc = quantize_int4_rows(v32)
-                self.val_sum_table(lvl).copy_(q)
-                sc_dst = self.val_scale_table(lvl)
+                dst_v.copy_(q)
                 assert sc_dst is not None
                 sc_dst.copy_(sc)
             elif self.config.is_int8:
                 q, sc = _quantize_int8_rows(v32)
-                self.val_sum_table(lvl).copy_(q)
-                sc_dst = self.val_scale_table(lvl)
+                dst_v.copy_(q)
                 assert sc_dst is not None
                 sc_dst.copy_(sc)
             else:
-                self.val_sum_table(lvl).copy_(v32.to(dtype=self.storage_dtype))
+                dst_v.copy_(v32.to(dtype=self.storage_dtype))
 
     def clone_detached(self) -> DifferentiableLatticeMemory:
         copy_mem = DifferentiableLatticeMemory(self.config)
@@ -1112,6 +1121,53 @@ class DifferentiableLatticeMemory(nn.Module):
 
     def _level_indices(self, vertices: torch.Tensor, lvl: int) -> torch.Tensor:
         return combinatorial_rank(vertices, self.depths[lvl], self._binom)
+
+    def _batched_kuhn_and_rank(self, walks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse Kuhn triangulation + direct combinatorial ranking across ALL L layers in 1 pass.
+
+        Uses the exact identity ``y_verts == cumsum(vertices[..., :-1])`` so no intermediate
+        ``(N, P, L, k, k)`` vertex tensor is ever allocated.
+        Returns ``(slot_idx_all [N, P, L, k], bary_w_all [N, P, L, k])``.
+        """
+        N, P, L, k_dim = walks.shape
+        dev = walks.device
+        if k_dim <= 1:
+            slot_idx_all = torch.zeros((N, P, L, 1), dtype=torch.int64, device=dev)
+            bary_w_all = torch.ones((N, P, L, 1), dtype=torch.float32, device=dev)
+            return slot_idx_all, bary_w_all
+        depths_f = self.router._depths_f.to(device=dev, dtype=torch.float32)  # (L,)
+        p_sum = walks.float().sum(dim=-1, keepdim=True).clamp(min=1e-7)
+        u_all = (walks.float() / p_sum) * depths_f.view(1, 1, L, 1)
+        y_all = torch.cumsum(u_all[..., :-1], dim=-1)
+        y_max = depths_f.view(1, 1, L, 1)
+        y_all = torch.minimum(y_all.clamp(min=0.0), y_max)
+        y_floor = torch.floor(y_all).to(torch.int64)
+        y_frac = (y_all - y_floor.float()).clamp(0.0, 1.0)
+        ord_rev = torch.argsort(torch.flip(y_frac, dims=[-1]), dim=-1, descending=True, stable=True)
+        ord_y = (k_dim - 2) - ord_rev
+        g_all = torch.gather(y_frac, -1, ord_y)
+        ones_g = torch.ones_like(g_all[..., :1])
+        zeros_g = torch.zeros_like(g_all[..., :1])
+        g_pad = torch.cat([ones_g, g_all, zeros_g], dim=-1)
+        bary_w_all = (g_pad[..., :-1] - g_pad[..., 1:]).clamp(min=0.0)
+        oh_all = F.one_hot(ord_y, num_classes=k_dim - 1).to(torch.int64)
+        zero_step = torch.zeros((N, P, L, 1, k_dim - 1), dtype=torch.int64, device=dev)
+        increments = torch.cumsum(torch.cat([zero_step, oh_all], dim=-2), dim=-2)
+        y_verts = torch.minimum(
+            y_floor.unsqueeze(-2) + increments,
+            depths_f.to(torch.int64).view(1, 1, L, 1, 1),
+        )
+        stride = self._binom.shape[1]
+        j_idx = torch.arange(k_dim - 1, dtype=torch.int64, device=dev)
+        bars_all = y_verts + j_idx
+        flat_pos = (bars_all * stride + (j_idx + 1)).reshape(-1)
+        slot_idx_all = (
+            self._binom.reshape(-1)
+            .index_select(0, flat_pos)
+            .reshape(N, P, L, k_dim, k_dim - 1)
+            .sum(dim=-1)
+        )
+        return slot_idx_all, bary_w_all
 
     def _read_level_from_state(
         self,
@@ -1278,33 +1334,7 @@ class DifferentiableLatticeMemory(nn.Module):
 
         with _disable_autocast(flat_keys.device):
             walks = self.router(flat_keys)  # (N, P, L, k)
-            # Batch Kuhn triangulation + combinatorial ranking across ALL L layers in 1 vectorized pass!
-            k_dim = self.config.simplex_dim
-            depths_f = self.router._depths_f.to(device=flat_keys.device, dtype=torch.float32)  # (L,)
-            p_sum = walks.float().sum(dim=-1, keepdim=True).clamp(min=1e-7)
-            u_all = (walks.float() / p_sum) * depths_f.view(1, 1, self.num_levels, 1)
-            y_all = torch.cumsum(u_all[..., :-1], dim=-1)
-            y_max = depths_f.view(1, 1, self.num_levels, 1)
-            y_all = torch.minimum(y_all.clamp(min=0.0), y_max)
-            y_floor = torch.floor(y_all).to(torch.int64)
-            y_frac = (y_all - y_floor.float()).clamp(0.0, 1.0)
-            ord_rev = torch.argsort(torch.flip(y_frac, dims=[-1]), dim=-1, descending=True, stable=True)
-            ord_y = (k_dim - 2) - ord_rev
-            g_all = torch.gather(y_frac, -1, ord_y)
-            ones_g = torch.ones_like(g_all[..., :1])
-            zeros_g = torch.zeros_like(g_all[..., :1])
-            g_pad = torch.cat([ones_g, g_all, zeros_g], dim=-1)
-            bary_w_all = (g_pad[..., :-1] - g_pad[..., 1:]).clamp(min=0.0)  # (N, P, L, k)
-            oh_all = F.one_hot(ord_y, num_classes=k_dim - 1).to(torch.int64)
-            zero_step = torch.zeros((N, P, self.num_levels, 1, k_dim - 1), dtype=torch.int64, device=flat_keys.device)
-            increments = torch.cumsum(torch.cat([zero_step, oh_all], dim=-2), dim=-2)
-            y_verts = torch.minimum(y_floor.unsqueeze(-2) + increments, depths_f.to(torch.int64).view(1, 1, self.num_levels, 1, 1))
-            # Direct rank from y_verts (y_verts IS ALREADY cumsum(vertices[..., :-1])! Saves an extra diff+cumsum!)
-            stride = self._binom.shape[1]
-            j_idx = torch.arange(k_dim - 1, dtype=torch.int64, device=flat_keys.device)
-            bars_all = y_verts + j_idx
-            flat_pos = (bars_all * stride + (j_idx + 1)).reshape(-1)
-            slot_idx_all = self._binom.reshape(-1).index_select(0, flat_pos).reshape(N, P, self.num_levels, k_dim, k_dim - 1).sum(dim=-1)
+            slot_idx_all, bary_w_all = self._batched_kuhn_and_rank(walks)
 
             total_val = torch.zeros((N, self.config.value_dim), dtype=torch.float32, device=flat_keys.device)
             path_val_acc = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=flat_keys.device)
@@ -1511,13 +1541,13 @@ class DifferentiableLatticeMemory(nn.Module):
 
         with _disable_autocast(dev):
             walks = self.router(flat_k)
+            slot_idx_all, bary_w_all = self._batched_kuhn_and_rank(walks)
             residual = flat_v.float()
             scales = self.level_scales()
 
-            for lvl, d in enumerate(self.depths):
-                p_lvl = walks[:, :, lvl, :]
-                verts, bary_w = kuhn_barycentric_triangulate(p_lvl, d)
-                slot_idx = self._level_indices(verts, lvl)
+            for lvl in range(self.num_levels):
+                slot_idx = slot_idx_all[:, :, lvl, :]
+                bary_w = bary_w_all[:, :, lvl, :]
 
                 if lvl < start_lvl or lvl >= end_lvl:
                     if lvl < start_lvl:
