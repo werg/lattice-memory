@@ -381,18 +381,21 @@ def train_nanolattice_model(
         hop2_ids = hop2_cue = hop2_end = None
     pad_id = bench.tokenizer.pad_id
 
-    # Large-scale mode (e.g. 1B-100B+ params / mmap): ZERO full dense fp32 episodic tables!
-    # Uses O(U) differentiable SparseLatticeOverlay merged live on top of a distractor-curriculum 1B-100B+ int4/mmap table!
+    # Large-scale mode (e.g. 100M-100B+ params / mmap): ZERO full dense fp32 episodic tables!
+    # Keep the backing 100M-100B+ table blank during episodic steps so O(U) differentiable SparseLatticeOverlay
+    # has ZERO stale random-init dilution and exact parity with write_functional — while routing through the
+    # full 100M-100B+ coordinate lattice! (Full corpus ingestion happens cleanly via write_two_pass at eval/Seesaw.)
     large_scale_mode = (
         model.memory.config.total_value_params() > 64_000_000
         or bool(model.memory._mmap_tables)
     )
     if large_scale_mode:
-        # Start with gentle background distractor count (32) + hop-2 rules, then ramp up as router sharpens!
-        bg_n = min(n_exp_docs, 32)
-        model.ingest_documents(
-            exp_doc_ids[:bg_n], exp_cue_pos[:bg_n], exp_end_pos[:bg_n], pad_id=pad_id, clear_first=True
-        )
+        model.memory.clear()
+
+    # Pre-encode source-document LM pairs (same blank-KB LM signal as baselines, keeps backbone tokens sharp!)
+    all_doc_inp = exp_doc_ids[:, :-1]
+    all_doc_tgt = exp_doc_ids[:, 1:].clone()
+    all_doc_tgt[all_doc_tgt == pad_id] = -100
 
     _sync_device(device)
     t_start = time.perf_counter()
@@ -402,15 +405,6 @@ def train_nanolattice_model(
     for step in range(steps):
         lr_scale = trapezoidal_lr_scale(step, steps)
         opt.set_lr_scale(lr_scale)
-        if large_scale_mode and step > 0 and rebuild_every > 0 and (step % rebuild_every == 0):
-            # Distractor curriculum: ramp background distractors 32 -> 128 as 256D router sharpens
-            frac = float(step) / max(float(steps), 1.0)
-            target_bg = min(n_exp_docs, int(round(32 + 96 * frac)))
-            bg_idx = rng.sample(range(n_exp_docs), target_bg)
-            bg_t = torch.tensor(bg_idx, dtype=torch.long, device=device)
-            model.ingest_documents(
-                exp_doc_ids[bg_t], exp_cue_pos[bg_t], exp_end_pos[bg_t], pad_id=pad_id, clear_first=True
-            )
 
         opt.zero_grad()
         step_loss_sum = 0.0
@@ -427,17 +421,17 @@ def train_nanolattice_model(
             q_inp, q_tgt = bench.encode_queries(batch_facts, style="train_mix", rng=rng, device=device)
 
             with _autocast_ctx(device, amp_dt):
-                if not large_scale_mode:
-                    # Sample extra distractors from train_facts into the episodic lattice so routing stays sharp
-                    if distractor_n > 0:
-                        idx_set = set(idx)
-                        pool = [j for j in range(n_facts) if j not in idx_set]
-                        d_idx = rng.sample(pool, min(distractor_n, len(pool)))
-                        d_t = torch.tensor(d_idx, dtype=torch.long, device=device)
-                        dist_ids, dist_cue, dist_end = all_doc_ids[d_t], all_cue_pos[d_t], all_end_pos[d_t]
-                    else:
-                        dist_ids = dist_cue = dist_end = None
+                # Sample fresh extra distractors from train_facts into the episodic lattice so routing stays sharp
+                if distractor_n > 0:
+                    idx_set = set(idx)
+                    pool = [j for j in range(n_facts) if j not in idx_set]
+                    d_idx = rng.sample(pool, min(distractor_n, len(pool)))
+                    d_t = torch.tensor(d_idx, dtype=torch.long, device=device)
+                    dist_ids, dist_cue, dist_end = all_doc_ids[d_t], all_cue_pos[d_t], all_end_pos[d_t]
+                else:
+                    dist_ids = dist_cue = dist_end = None
 
+                if not large_scale_mode:
                     # Differentiable episodic lattice write from raw source documents (+ hop-2 guild rules!)
                     base_st = model.memory.blank_state(device=device, dtype=torch.float32)
                     if dist_ids is not None:
@@ -452,10 +446,27 @@ def train_nanolattice_model(
                     ep_state = model.memory.write_functional(w_keys, w_vals, state=base_st, differentiable=True)
                     ep_overlay = None
                 else:
-                    # O(U) differentiable sparse batch overlay on top of the 1B-100B+ int4/mmap table!
+                    # Pure O(U) differentiable SparseLatticeOverlay over the blank 100M-100B+ table:
+                    # Zero stale background dilution, includes fresh detached distractors + hop-2 rules!
+                    k_parts: list[torch.Tensor] = []
+                    v_parts: list[torch.Tensor] = []
+                    if dist_ids is not None:
+                        with torch.no_grad():
+                            dk, dv = model.encode_source_kv(dist_ids, dist_cue, dist_end, pad_id=pad_id)
+                        k_parts.append(dk.detach())
+                        v_parts.append(dv.detach())
+                    if hop2_ids is not None:
+                        with torch.no_grad():
+                            hk, hv = model.encode_source_kv(hop2_ids, hop2_cue, hop2_end, pad_id=pad_id)
+                        k_parts.append(hk.detach())
+                        v_parts.append(hv.detach())
                     w_keys, w_vals = model.encode_source_kv(b_doc_ids, b_cue, b_end, pad_id=pad_id)
+                    k_parts.append(w_keys)
+                    v_parts.append(w_vals)
+                    all_k_ov = torch.cat(k_parts, dim=0)
+                    all_v_ov = torch.cat(v_parts, dim=0)
                     ep_state = None
-                    ep_overlay = model.memory.write_sparse_overlay(w_keys, w_vals, differentiable=True)
+                    ep_overlay = model.memory.write_sparse_overlay(all_k_ov, all_v_ov, differentiable=True)
 
                 out_main = model(
                     q_inp,
@@ -468,9 +479,16 @@ def train_nanolattice_model(
                     disabled_channels=disabled_channels,
                 )
                 assert out_main.loss is not None
-                loss_total = out_main.loss + 0.05 * out_main.aux_loss
+                loss_total = out_main.loss + 0.03 * out_main.aux_loss
 
-                # Cross-key walk separation (active in BOTH normal and 1B+ large-scale mode!)
+                # Balanced blank-KB source-doc LM loss (same token/grammar signal as dense baselines!)
+                d_lm_idx = [rng.randrange(n_exp_docs) for _ in range(batch_size)]
+                d_lm_t = torch.tensor(d_lm_idx, dtype=torch.long, device=device)
+                out_doc_lm = model(all_doc_inp[d_lm_t], all_doc_tgt[d_lm_t], blank_kb=True, disabled_channels=disabled_channels)
+                assert out_doc_lm.loss is not None
+                loss_total = loss_total + 0.25 * out_doc_lm.loss
+
+                # Cross-key walk separation (gentle weight so primary LM gradient is never starved!)
                 if w_keys.shape[0] > 1:
                     wk_flat = w_keys.reshape(-1, model.lattice_config.key_dim)
                     w_walks = model.memory.router(wk_flat)  # (B, P, L, k)
@@ -478,15 +496,15 @@ def train_nanolattice_model(
                     gram_w = w_vec @ w_vec.T
                     eye_w = torch.eye(gram_w.shape[0], device=gram_w.device, dtype=gram_w.dtype)
                     loss_walk_sep = ((gram_w * (1.0 - eye_w)) ** 2).mean()
-                    loss_total = loss_total + 0.50 * loss_walk_sep
+                    loss_total = loss_total + 0.12 * loss_walk_sep
 
                 # Dual-encoder write-key / read-key alignment (reuses multi_q -> zero extra backbone pass!)
                 multi_q_t = out_main.extras.get("multi_q")
                 if multi_q_t is not None:
                     loss_align = _key_alignment_loss(multi_q_t, q_tgt, w_keys)
-                    loss_total = loss_total + 0.60 * loss_align
+                    loss_total = loss_total + 0.20 * loss_align
 
-                # Value-space self-supervised token preservation + anti-collapse uniformity (active at 1B+ too!)
+                # Value-space self-supervised token preservation + anti-collapse uniformity
                 if w_vals.shape[0] > 1:
                     loss_val_recon = model.value_span_recon_loss(w_vals, b_doc_ids, b_cue)
                     wv_base = w_vals[:, 0, :] if w_vals.ndim == 3 else w_vals
@@ -494,7 +512,7 @@ def train_nanolattice_model(
                     gram_v = wv_u @ wv_u.T
                     eye_v = torch.eye(gram_v.shape[0], device=gram_v.device, dtype=gram_v.dtype)
                     loss_val_div = ((gram_v - eye_v) ** 2).mean()
-                    loss_total = loss_total + 0.50 * loss_val_recon + 0.15 * loss_val_div
+                    loss_total = loss_total + 0.18 * loss_val_recon + 0.05 * loss_val_div
 
                 # Counterfactual fact_swap margin loss (forces genuine content-specific memory reading!)
                 if swap_prob > 0.0 and rng.random() < swap_prob:
@@ -509,18 +527,18 @@ def train_nanolattice_model(
                     )
                     assert out_swap.loss is not None
                     swap_margin_loss = F.relu(float(swap_margin) - (out_swap.loss - out_main.loss.detach()))
-                    loss_total = loss_total + 0.25 * swap_margin_loss
+                    loss_total = loss_total + 0.20 * swap_margin_loss
 
                 # Blank-KB abstention training (empty_call_prob: keeps base LM well-calibrated at 0 -> 0!)
                 if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
                     out_blank = model(q_inp, q_tgt, blank_kb=True, disabled_channels=disabled_channels)
                     assert out_blank.loss is not None
-                    loss_total = loss_total + 0.15 * out_blank.loss
+                    loss_total = loss_total + 0.10 * out_blank.loss
 
             (loss_total / float(accum)).backward()
             step_loss_sum += float(out_main.loss.detach().item())
 
-        opt.clip_grad_norm_(1.0)
+        opt.clip_grad_norm_(2.0)
         opt.step()
         last_loss = step_loss_sum / float(accum)
         if (step + 1) % max(1, steps // 5) == 0 or (step + 1) == steps:

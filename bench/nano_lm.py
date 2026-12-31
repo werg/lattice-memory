@@ -762,13 +762,15 @@ def build_muon_adamw(
                     seen.add(id(p))
         extra_kb = [p for p in model.parameters() if p.requires_grad and id(p) not in seen]
         d_scale = (backbone.config.n_embd / 256.0) ** -0.5
+        val_dim = int(getattr(getattr(model, "lattice_config", None), "value_dim", 256))
+        kb_scale = (max(256, val_dim) / 256.0) ** -0.5
         adamw_groups: list[dict[str, object]] = [
             {"name": "embed", "params": groups["embed"], "lr": adamw_lr * 2.0 * d_scale, "weight_decay": 0.0},
             {"name": "lm_head", "params": groups["lm_head"], "lr": adamw_lr * 1.0 * d_scale, "weight_decay": 0.0},
             {"name": "lambdas", "params": groups["lambdas"], "lr": adamw_lr * 0.5, "weight_decay": 0.0},
             {"name": "backbone_other", "params": groups["other"], "lr": adamw_lr, "weight_decay": 0.0},
-            {"name": "lattice_router", "params": router_params, "lr": adamw_lr * 0.08, "weight_decay": 0.0},
-            {"name": "kb_and_memory", "params": extra_kb, "lr": adamw_lr * 1.5, "weight_decay": 1e-4},
+            {"name": "lattice_router", "params": router_params, "lr": adamw_lr * 0.12, "weight_decay": 0.0},
+            {"name": "kb_and_memory", "params": extra_kb, "lr": adamw_lr * 1.2 * kb_scale, "weight_decay": 1e-4},
         ]
         return MuonAdamW(
             groups["muon"],
