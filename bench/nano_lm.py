@@ -543,22 +543,35 @@ class NanoTransformer(nn.Module):
         x0: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
         kb: KBInjectionPayload | None = None,
+        stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None,
     ) -> torch.Tensor:
-        """Run upper layers ``query_layer + 1 .. n_layer - 1`` + ``lm_head`` + logit softcap."""
+        """Run upper layers ``query_layer + 1 .. n_layer - 1`` + ``lm_head`` + logit softcap.
+
+        Optional ``stage_hooks`` maps a layer index ``i`` to a callback invoked right after layer ``i``
+        returns, enabling **multi-stage iterative KB reads** (read -> think -> re-query the lattice ->
+        inject refined memory into the upper layers + final MTR!) inside a single forward pass.
+        """
         seq_len = h_mid.shape[1]
         cos, sin = self.rope.get_cos_sin(seq_len, h_mid.device)
         x = h_mid
         x0_eff = x0 if x0 is not None else rms_norm(h_mid)
-        if kb is not None and kb.split_residual_delta is not None:
-            x = x + kb.split_residual_delta.to(device=x.device, dtype=x.dtype)
+        active_kb = kb
+        if active_kb is not None and active_kb.split_residual_delta is not None:
+            x = x + active_kb.split_residual_delta.to(device=x.device, dtype=x.dtype)
         q_layer = int(self.config.query_layer or 0)
         for i in range(q_layer + 1, self.config.n_layer):
-            x = self._run_layer(i, x, x0_eff, input_ids, cos, sin, kb=kb)
+            x = self._run_layer(i, x, x0_eff, input_ids, cos, sin, kb=active_kb)
+            if stage_hooks is not None and i in stage_hooks and input_ids is not None:
+                next_kb = stage_hooks[i](x, input_ids)
+                if next_kb is not None:
+                    active_kb = next_kb
+                    if active_kb.split_residual_delta is not None:
+                        x = x + active_kb.split_residual_delta.to(device=x.device, dtype=x.dtype)
         h_final = rms_norm(x)
         pre_logits = self.lm_head(h_final).float()
         # Channel 5: Post-final_norm FWEM uncertainty-gated Memory-Token Reader (exact 0 -> 0 on blank KB!)
-        if kb is not None and kb.mtr_fn is not None:
-            mtr_delta = kb.mtr_fn(h_final, pre_logits)
+        if active_kb is not None and active_kb.mtr_fn is not None:
+            mtr_delta = active_kb.mtr_fn(h_final, pre_logits)
             if mtr_delta is not None:
                 logits = self.lm_head((h_final + mtr_delta.to(device=h_final.device, dtype=h_final.dtype))).float()
             else:
@@ -575,10 +588,11 @@ class NanoTransformer(nn.Module):
         input_ids: torch.Tensor,
         *,
         split_hook: Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None] | None = None,
+        stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None,
     ) -> torch.Tensor:
         h_mid, x0 = self.encode_hidden_with_x0(input_ids)
         kb = split_hook(h_mid, input_ids) if split_hook is not None else None
-        return self.forward_from_mid(h_mid, x0=x0, input_ids=input_ids, kb=kb)
+        return self.forward_from_mid(h_mid, x0=x0, input_ids=input_ids, kb=kb, stage_hooks=stage_hooks)
 
     def param_groups_nanochat(self) -> dict[str, list[nn.Parameter]]:
         """Partition parameters into authentic 2026 NanoChat optimizer groups."""

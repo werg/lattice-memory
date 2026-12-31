@@ -432,3 +432,87 @@ def test_four_scaleup_pillars_multihop_procedural_bpe_pareto_and_residual_merger
     assert pareto_json.exists()
     assert len(p_rep["points"]) == 3
     assert {pt["label"] for pt in p_rep["points"]} == {"NoKB-micro", "NoKB-tiny", "NanoLattice-micro-10M"}
+
+
+def test_two_stage_iterative_kb_reads_hindsight_opsd_and_capability_frontier(tmp_path: Path) -> None:
+    from bench.capability_frontier import (
+        CapabilityFrontierBenchmark,
+        build_arg_parser as frontier_parser,
+        run_capability_frontier,
+    )
+    from bench.hindsight import verify_prediction
+
+    # 1. Verify 2-stage iterative KB reads: exact 0 -> 0 blank abstention + gradient flow through Stage-2 projector
+    bench, lm_cfg, lat_cfg = _tiny_bench_and_cfg()
+    m2 = NanoLatticeModel(
+        lm_cfg, lattice_config=lat_cfg, num_queries=4, hyper_lora_rank=16, init_gate=0.15, num_read_stages=2
+    )
+    assert m2.stage2_after_layer is not None
+    assert m2.mq_projector_stage2 is not None
+    with torch.no_grad():
+        torch.nn.init.normal_(m2.backbone.lm_head.weight, std=0.05)
+        for blk in m2.backbone.blocks:
+            torch.nn.init.normal_(blk.attn.c_proj.weight, std=0.05)
+            torch.nn.init.normal_(blk.mlp.c_proj.weight, std=0.05)
+
+    doc_ids, cue_pos, end_pos = bench.encode_documents(bench.train_facts[:8])
+    inp, tgt = bench.encode_queries(bench.train_facts[:8], style="paraphrase_eval")
+    m2.eval()
+    with torch.no_grad():
+        out_b = m2(inp, blank_kb=True)
+        raw_b = m2.backbone(inp)
+    assert torch.equal(out_b.logits, raw_b)
+    for k, val in out_b.extras.items():
+        if k.endswith("_norm"):
+            assert float(val.item()) == 0.0
+
+    m2.train()
+    ep_st = m2.build_episodic_state(doc_ids, cue_pos, end_pos, pad_id=bench.tokenizer.pad_id)
+    out2 = m2(inp, tgt, kb_state=ep_st)
+    assert out2.loss is not None
+    assert "multi_q_stage2" in out2.extras
+    (out2.loss + 0.05 * out2.aux_loss).backward()
+    assert m2.mq_projector.proj.weight.grad is not None and float(m2.mq_projector.proj.weight.grad.abs().sum().item()) > 0.0
+    assert (
+        m2.mq_projector_stage2.proj.weight.grad is not None
+        and float(m2.mq_projector_stage2.proj.weight.grad.abs().sum().item()) > 0.0
+    )
+
+    # 2. Verify executable Python & structured Knowledge-Work verifiers
+    fb = CapabilityFrontierBenchmark(n_train_tasks=20, n_eval_tasks=10, n_transfer_tasks=10, seed=7)
+    code_task = next(t for t in fb.train_tasks if t.verifier_kind == "python_exec")
+    kw_task = next(t for t in fb.train_tasks if t.family == "kw_multihop")
+    assert len(kw_task.source_docs) == 3  # true 3-hop chain across 3 separate docs!
+    ok_good, _ = verify_prediction(code_task, code_task.target_solution)
+    ok_bad, _ = verify_prediction(code_task, "999999")
+    assert ok_good and not ok_bad
+    ok_kw, _ = verify_prediction(kw_task, kw_task.target_solution)
+    assert ok_kw
+
+    # 3. End-to-end Capability Frontier CLI smoke (Hindsight OPSD + Seesaw + 3-curve plateau diagnosis)
+    out_json = tmp_path / "frontier_smoke.json"
+    f_args = frontier_parser().parse_args(
+        [
+            "--preset", "micro",
+            "--device", "cpu",
+            "--rounds", "1",
+            "--opsd-steps-per-round", "2",
+            "--seesaw-steps-per-round", "2",
+            "--batch-size", "4",
+            "--read-stages", "2",
+            "--mem-depths", "2,3",
+            "--mem-dtype", "fp32",
+            "--value-dim", "32",
+            "--n-train-tasks", "15",
+            "--n-eval-tasks", "5",
+            "--n-transfer-tasks", "5",
+            "--out-json", str(out_json),
+        ]
+    )
+    f_rep = run_capability_frontier(f_args)
+    assert out_json.exists()
+    assert len(f_rep["trajectory"]) == 1
+    row = f_rep["trajectory"][0]
+    assert "nokb_eval" in row and "lattice_eval" in row and "oracle_ceiling_eval" in row and "lattice_transfer" in row
+    assert row["lattice_round"]["hindsight_notes_added"] >= 0
+    assert row["lattice_round"]["seesaw_touched_nodes"] > 0

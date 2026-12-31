@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import torch
 from torch import nn
@@ -936,9 +936,11 @@ class NanoLatticeModel(BaseBenchModel):
         hyper_lora_rank: int = 16,
         channel_context_dim: int | None = None,
         init_gate: float = 0.25,
+        num_read_stages: int = 1,
         seed: int = 0,
     ) -> None:
         super().__init__(lm_config)
+        self.num_read_stages = max(1, min(2, int(num_read_stages)))
         self.lattice_config = lattice_config or LatticeConfig(
             key_dim=min(128, lm_config.n_embd),
             value_dim=min(128, lm_config.n_embd),
@@ -959,6 +961,19 @@ class NanoLatticeModel(BaseBenchModel):
             num_queries=self.num_queries,
             seed=seed,
         )
+        # Optional Stage-2 iterative KB re-query projector (read -> mid-layers think -> re-query lattice!)
+        upper = lm_config.upper_layers
+        if self.num_read_stages >= 2 and len(upper) >= 2:
+            self.stage2_after_layer: int | None = upper[len(upper) // 2 - 1]
+            self.mq_projector_stage2: MultiQueryLatticeProjector | None = MultiQueryLatticeProjector(
+                lm_config.n_embd,
+                self.lattice_config.key_dim,
+                num_queries=self.num_queries,
+                seed=seed + 7919,
+            )
+        else:
+            self.stage2_after_layer = None
+            self.mq_projector_stage2 = None
         self.source_writer = LatticeSourceWriter(
             hidden_dim=lm_config.n_embd,
             key_dim=self.lattice_config.key_dim,
@@ -1058,6 +1073,7 @@ class NanoLatticeModel(BaseBenchModel):
             sum(p.numel() for p in self.memory.router.parameters())
             + self.memory.level_logits.numel()
             + sum(p.numel() for p in self.mq_projector.parameters())
+            + (sum(p.numel() for p in self.mq_projector_stage2.parameters()) if self.mq_projector_stage2 is not None else 0)
             + sum(p.numel() for p in self.kv_editor.parameters())
             + sum(p.numel() for p in self.ffn_hyper_lora.parameters())
             + sum(p.numel() for p in self.control_projector.parameters())
@@ -1216,10 +1232,12 @@ class NanoLatticeModel(BaseBenchModel):
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
         sparse_overlay: SparseLatticeOverlay | None = None,
         disabled_channels: Sequence[str] | None = None,
+        projector: MultiQueryLatticeProjector | None = None,
     ) -> tuple[KBInjectionPayload, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         bsz, seq_len, _ = h_mid.shape
         rich_k = self.num_queries * (1 + self.memory.num_levels + self.lattice_config.num_paths)
         off = frozenset(disabled_channels) if disabled_channels else frozenset()
+        proj = self.mq_projector if projector is None else projector
 
         if blank_kb:
             slots = h_mid.new_zeros((bsz, seq_len, rich_k, self.lattice_config.value_dim))
@@ -1228,7 +1246,7 @@ class NanoLatticeModel(BaseBenchModel):
             conf = scores.mean(dim=-1)
             multi_q_out: torch.Tensor | None = None
         else:
-            multi_q = self.mq_projector(rms_norm(h_mid))  # (B, T, Q, key_dim)
+            multi_q = proj(rms_norm(h_mid))  # (B, T, Q, key_dim)
             multi_q_out = multi_q
             bank = self.memory.retrieve_multi_query_bank(
                 multi_q,
@@ -1237,8 +1255,8 @@ class NanoLatticeModel(BaseBenchModel):
                 sparse_leaves=sparse_leaves,
                 sparse_overlay=sparse_overlay,
             )
-            slots = bank.shared_payloads  # (B, T, Q*(L+P), value_dim)
-            scores = bank.scores.float()  # (B, T, Q*(L+P))
+            slots = bank.shared_payloads  # (B, T, Q*(1+L+P), value_dim)
+            scores = bank.scores.float()  # (B, T, Q*(1+L+P))
 
             # Router balance + path separation + cross-key separation + multi-query orthogonality (train-only!)
             if self.training:
@@ -1246,7 +1264,7 @@ class NanoLatticeModel(BaseBenchModel):
                 if flat_q.shape[0] > 512:
                     flat_q = flat_q[:512]
                 walks = self.memory.router(flat_q)
-                aux_loss = self.memory.router.diversity_and_balance_loss(walks) + 0.5 * self.mq_projector.diversity_loss(
+                aux_loss = self.memory.router.diversity_and_balance_loss(walks) + 0.5 * proj.diversity_loss(
                     multi_q
                 )
             else:
@@ -1367,18 +1385,51 @@ class NanoLatticeModel(BaseBenchModel):
             diag_holder.append(diag)
             return payload
 
-        logits = self.backbone(input_ids, split_hook=hook)
+        stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None
+        if self.stage2_after_layer is not None and self.mq_projector_stage2 is not None:
+            proj2 = self.mq_projector_stage2
+
+            def hook_stage2(h_s2: torch.Tensor, _ids: torch.Tensor) -> KBInjectionPayload:
+                payload2, aux2, conf2, diag2 = self._build_kb_payload(
+                    h_s2,
+                    kb_dropout=kb_dropout,
+                    blank_kb=blank_kb,
+                    swap_kb=swap_kb,
+                    kb_state=kb_state,
+                    sparse_leaves=sparse_leaves,
+                    sparse_overlay=sparse_overlay,
+                    disabled_channels=disabled_channels,
+                    projector=proj2,
+                )
+                aux_holder.append(aux2)
+                conf_holder.append(conf2)
+                diag_holder.append(diag2)
+                return payload2
+
+            stage_hooks = {self.stage2_after_layer: hook_stage2}
+
+        logits = self.backbone(input_ids, split_hook=hook, stage_hooks=stage_hooks)
         loss = self.compute_loss(logits, targets)
         extras: dict[str, Any] = {}
         if diag_holder:
             raw_d = diag_holder[0]
             mtr_h = raw_d.pop("_mtr_holder", [])
+            if len(diag_holder) > 1:
+                raw_d2 = diag_holder[-1]
+                mtr_h = raw_d2.pop("_mtr_holder", []) or mtr_h
+                if "multi_q" in raw_d2:
+                    raw_d["multi_q_stage2"] = raw_d2["multi_q"]
+                for k_n in ("prefix_norm", "kv_delta_norm", "lora_core_norm", "control_norm"):
+                    if k_n in raw_d and k_n in raw_d2:
+                        raw_d[k_n] = torch.maximum(raw_d[k_n], raw_d2[k_n])
             raw_d["mtr_norm"] = mtr_h[0] if mtr_h else logits.new_zeros(())
             extras = raw_d
+        aux_out = sum(aux_holder) / float(len(aux_holder)) if aux_holder else logits.new_zeros(())
+        conf_out = sum(conf_holder) / float(len(conf_holder)) if conf_holder else None
         return ModelOutput(
             logits=logits,
             loss=loss,
-            aux_loss=aux_holder[0] if aux_holder else logits.new_zeros(()),
-            confidence=conf_holder[0] if conf_holder else None,
+            aux_loss=aux_out,
+            confidence=conf_out,
             extras=extras,
         )
