@@ -145,10 +145,10 @@ class SparseDeltaLattice:
 def compute_lattice_footprint(mem: DifferentiableLatticeMemory, *, eps: float = 1e-6) -> LatticeFootprint:
     total = sum(mem.table_sizes)
     active = sum(mem.active_slot_counts(eps=eps).values())
-    elem_bytes = torch.tensor([], dtype=mem.storage_dtype).element_size()
-    scale_bytes = 4 if mem.config.is_int8 else 0
-    dense_bytes = total * (4 + scale_bytes + mem.config.value_dim * elem_bytes)
-    sparse_bytes = active * (8 + 4 + scale_bytes + mem.config.value_dim * elem_bytes)
+    elem_bytes = 0.5 if mem.config.is_int4 else float(torch.tensor([], dtype=mem.storage_dtype).element_size())
+    scale_bytes = 4 if (mem.config.is_int8 or mem.config.is_int4) else 0
+    dense_bytes = int(total * (4 + scale_bytes + mem.config.value_dim * elem_bytes))
+    sparse_bytes = int(active * (8 + 4 + scale_bytes + mem.config.value_dim * elem_bytes))
     sparsity = 1.0 - (active / max(total, 1))
     return LatticeFootprint(
         total_slots=total,

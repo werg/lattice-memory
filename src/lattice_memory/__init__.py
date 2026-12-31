@@ -32,6 +32,8 @@ from lattice_memory.core import (
     kuhn_barycentric_triangulate,
     level_cardinality,
     promote_delta_into,
+    quantize_int4_rows,
+    dequantize_int4_rows,
 )
 from lattice_memory.merger import (
     MergeDiagnostics,

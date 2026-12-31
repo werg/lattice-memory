@@ -336,5 +336,80 @@ def test_k16_full_d2_to_d8_throughput_smoke() -> None:
     out = mem.read(k)
     read_ms = (time.perf_counter() - t1) * 1000.0
     assert out.values.shape == (128, 256)
+    assert out.path_values is not None and out.path_values.shape == (128, 8, 256)
     assert write_ms < 5000.0, f"Write unexpectedly slow: {write_ms:.1f} ms"
     assert read_ms < 3000.0, f"Read unexpectedly slow: {read_ms:.1f} ms"
+
+
+def test_rich_multi_slot_neighborhood_retrieval_and_gradients() -> None:
+    torch.manual_seed(41)
+    cfg = LatticeConfig(key_dim=48, value_dim=32, simplex_dim=16, num_paths=6, dyadic_depths=(2, 3, 4, 5), dtype="float32")
+    mem = DifferentiableLatticeMemory(cfg)
+    wk = torch.randn(12, 48, requires_grad=True)
+    wv = torch.randn(12, 32, requires_grad=True)
+    qk = (wk.detach() + 0.05 * torch.randn_like(wk)).requires_grad_(True)
+
+    _, st = mem.write_and_read(wk, wv, qk)
+    bank = mem.retrieve_bank(qk, mode="rich", state=st)
+    # K = L (4 depths) + P (6 walks) = 10 rich neighborhood slots per query!
+    assert bank.shared_payloads.shape == (1, 12, 10, 32)
+    assert bank.scores.shape == (1, 12, 10)
+    assert bank.slot_depths is not None and bank.slot_depths.shape == (1, 12, 10)
+    assert bool(bank.valid_mask.any().item())
+    # Gradients flow through ALL K=10 rich slots back to router, write keys, write values, and query keys
+    loss = (bank.shared_payloads.mean(dim=2).squeeze(0) - wv).pow(2).mean()
+    loss.backward()
+    assert wk.grad is not None and wk.grad.abs().sum().item() > 0.0
+    assert wv.grad is not None and wv.grad.abs().sum().item() > 0.0
+    assert qk.grad is not None and qk.grad.abs().sum().item() > 0.0
+    assert mem.router.fc2.weight.grad is not None and mem.router.fc2.weight.grad.abs().sum().item() > 0.0
+
+
+def test_native_int4_quantized_and_mmap_offloaded_deep_layers(tmp_path: Path) -> None:
+    torch.manual_seed(53)
+    cfg_fp = LatticeConfig(key_dim=48, value_dim=64, simplex_dim=16, num_paths=6, dyadic_depths=(2, 3, 4, 5), dtype="float32")
+    cfg_i4 = LatticeConfig(key_dim=48, value_dim=64, simplex_dim=16, num_paths=6, dyadic_depths=(2, 3, 4, 5), dtype="int4")
+    mem_fp = DifferentiableLatticeMemory(cfg_fp)
+    mem_i4 = DifferentiableLatticeMemory(cfg_i4, router=mem_fp.router)
+
+    k = F.normalize(torch.randn(32, 48), dim=-1)
+    v = torch.randn(32, 64)
+    mem_fp.write(k, v)
+    mem_i4.write(k, v)
+    assert mem_i4.val_sum_table(0).dtype == torch.uint8
+    assert mem_i4.val_sum_table(0).shape[-1] == 32  # packed 2x 4-bit per byte!
+    cos_i4 = F.cosine_similarity(mem_i4.read(k).values, mem_fp.read(k).values, dim=-1).mean().item()
+    assert cos_i4 > 0.985, f"Expected >0.985 cosine for native int4 vs fp32, got {cos_i4:.5f}"
+    assert compute_lattice_footprint(mem_i4).dense_bytes < compute_lattice_footprint(mem_fp).dense_bytes * 0.25
+
+    # Mmap offloaded deep layer (d >= 5 lives on disk-backed int4 memmap -> 0 tensor RAM for d=5!)
+    mmap_dir = tmp_path / "mmap_deep"
+    cfg_mm = LatticeConfig(
+        key_dim=48,
+        value_dim=64,
+        simplex_dim=16,
+        num_paths=6,
+        dyadic_depths=(2, 3, 4, 5),
+        dtype="int4",
+        offload_min_depth=5,
+        mmap_dir=str(mmap_dir),
+    )
+    mem_mm = DifferentiableLatticeMemory(cfg_mm, router=mem_fp.router)
+    assert mem_mm.is_level_offloaded(3) and not mem_mm.is_level_offloaded(2)
+    assert mem_mm.mass_table(3).numel() == 0  # zero GPU/RAM buffer allocated for offloaded layer!
+    mem_mm.write(k, v)
+    assert mem_mm.active_slot_counts()[5] > 0
+    cos_mm = F.cosine_similarity(mem_mm.read(k).values, mem_i4.read(k).values, dim=-1).mean().item()
+    assert cos_mm > 0.999, f"Mmap offloaded int4 should match in-RAM int4, got {cos_mm:.5f}"
+    assert mem_mm.telemetry()["offloaded_depths"] == [5]
+
+
+def test_strict_shape_mismatch_guards() -> None:
+    cfg = LatticeConfig(key_dim=32, value_dim=16, simplex_dim=16, num_paths=4, dyadic_depths=(2, 3), dtype="float32")
+    mem = DifferentiableLatticeMemory(cfg)
+    with pytest.raises(ValueError, match="keys.shape"):
+        mem.read(torch.randn(4, 64))
+    with pytest.raises(ValueError, match="values.shape"):
+        mem.write(torch.randn(4, 32), torch.randn(4, 32))
+    with pytest.raises(ValueError, match="Mismatched key/value batch size"):
+        mem.write(torch.randn(4, 32), torch.randn(5, 16))
