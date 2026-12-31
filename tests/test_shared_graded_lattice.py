@@ -593,3 +593,420 @@ def test_sparse_read_path_consensus_backward_is_nan_free_on_blank_paths() -> Non
             assert torch.isfinite(p.grad).all()
 
 
+@pytest.mark.parametrize(
+    "dtype_spec",
+    ["float32", "bfloat16", "float16", "int8", "int4", "mmap_float32", "mmap_float16", "mmap_int8", "mmap_int4"],
+)
+@pytest.mark.parametrize("apply_decay", [False, True])
+def test_write_vs_write_functional_parity_all_dtypes_and_mmap(
+    tmp_path: Path, dtype_spec: str, apply_decay: bool
+) -> None:
+    """write() and write_functional(differentiable=False) must agree tightly across all dtypes, decay, and mmap."""
+    torch.manual_seed(107)
+    is_mmap = dtype_spec.startswith("mmap_")
+    real_dt = dtype_spec.replace("mmap_", "") if is_mmap else dtype_spec
+    extra1 = {"offload_min_depth": 3, "mmap_dir": str(tmp_path / f"{dtype_spec}_{apply_decay}_1")} if is_mmap else {}
+    extra2 = {"offload_min_depth": 3, "mmap_dir": str(tmp_path / f"{dtype_spec}_{apply_decay}_2")} if is_mmap else {}
+
+    cfg1 = LatticeConfig(key_dim=32, value_dim=24, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype=real_dt, **extra1)
+    cfg2 = LatticeConfig(key_dim=32, value_dim=24, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype=real_dt, **extra2)
+    m1 = DifferentiableLatticeMemory(cfg1)
+    m2 = DifferentiableLatticeMemory(cfg2, router=m1.router)
+
+    k1, v1 = F.normalize(torch.randn(14, 32), dim=-1), torch.randn(14, 24)
+    k2, v2 = F.normalize(torch.randn(14, 32), dim=-1), torch.randn(14, 24)
+    w2 = torch.rand(14)
+    w2[0] = 0.0  # zero weight sample
+    w2[1] = 1e-5  # tiny positive weight sample
+
+    m1.write(k1, v1, apply_decay=apply_decay)
+    m1.write(k2, v2, weights=w2, apply_decay=apply_decay)
+
+    st = m2.write_functional(k1, v1, apply_decay=apply_decay, differentiable=False)
+    m2.load_memory_state(st)
+    st = m2.write_functional(k2, v2, weights=w2, apply_decay=apply_decay, differentiable=False)
+    m2.load_memory_state(st)
+
+    all_k = torch.cat([k1, k2], dim=0)
+    o1 = m1.read(all_k).values
+    o2 = m2.read(all_k).values
+    assert torch.allclose(o1, o2, atol=2e-5, rtol=1e-4), f"Max diff {(o1 - o2).abs().max().item()}"
+    assert F.cosine_similarity(o1, o2, dim=-1).mean().item() > 0.999999
+    m1.close_mmap()
+    m2.close_mmap()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
+def test_read_embedding_bag_vs_general_forward_and_backward_parity(dtype: str) -> None:
+    """Fast F.embedding_bag read path must match general einsum path in forward AND autograd backward."""
+    from lattice_memory import LatticeMemoryState
+
+    torch.manual_seed(113)
+    cfg = LatticeConfig(key_dim=24, value_dim=20, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype=dtype)
+    mem = DifferentiableLatticeMemory(cfg)
+
+    # 1. write_and_read (state produced by differentiable write_functional)
+    wk1 = torch.randn(10, 24, requires_grad=True)
+    wv1 = torch.randn(10, 20, requires_grad=True)
+    qk1 = (wk1.detach() + 0.05 * torch.randn_like(wk1)).requires_grad_(True)
+    ro1, _ = mem.write_and_read(wk1, wv1, qk1)
+    (F.mse_loss(ro1.values, wv1) + 0.1 * ro1.confidence.pow(2).mean()).backward()
+    grads_fast = (
+        wk1.grad.clone(),
+        wv1.grad.clone(),
+        qk1.grad.clone(),
+        mem.level_logits.grad.clone(),
+        mem.router.fc2.weight.grad.clone(),
+    )
+
+    mem.zero_grad()
+    wk2 = wk1.detach().clone().requires_grad_(True)
+    wv2 = wv1.detach().clone().requires_grad_(True)
+    qk2 = qk1.detach().clone().requires_grad_(True)
+    orig_is_compiling = torch.compiler.is_compiling
+    torch.compiler.is_compiling = lambda: True  # force general einsum path
+    try:
+        ro2, _ = mem.write_and_read(wk2, wv2, qk2)
+        (F.mse_loss(ro2.values, wv2) + 0.1 * ro2.confidence.pow(2).mean()).backward()
+    finally:
+        torch.compiler.is_compiling = orig_is_compiling
+
+    assert torch.allclose(ro1.values.detach(), ro2.values.detach(), atol=1e-5)
+    assert torch.allclose(grads_fast[0], wk2.grad, atol=1e-5)
+    assert torch.allclose(grads_fast[1], wv2.grad, atol=1e-5)
+    assert torch.allclose(grads_fast[2], qk2.grad, atol=1e-5)
+    assert torch.allclose(grads_fast[3], mem.level_logits.grad, atol=1e-5)
+    assert torch.allclose(grads_fast[4], mem.router.fc2.weight.grad, atol=1e-5)
+
+    # 2. Direct read with explicit state requiring grad in native storage dtype
+    mem.zero_grad()
+    mem.write(torch.randn(10, 24), torch.randn(10, 20))
+    st1 = LatticeMemoryState(
+        masses=tuple(m.detach().clone().requires_grad_(True) for m in mem.current_state().masses),
+        val_sums=tuple(v.detach().clone().requires_grad_(True) for v in mem.current_state().val_sums),
+        val_scales=mem.current_state().val_scales,
+    )
+    q1 = torch.randn(8, 24, requires_grad=True)
+    out1 = mem.read(q1, state=st1)
+    (out1.values.pow(2).mean() + out1.confidence.mean()).backward()
+
+    mem.zero_grad()
+    st2 = LatticeMemoryState(
+        masses=tuple(m.detach().clone().requires_grad_(True) for m in mem.current_state().masses),
+        val_sums=tuple(v.detach().clone().requires_grad_(True) for v in mem.current_state().val_sums),
+        val_scales=mem.current_state().val_scales,
+    )
+    q2 = q1.detach().clone().requires_grad_(True)
+    torch.compiler.is_compiling = lambda: True
+    try:
+        out2 = mem.read(q2, state=st2)
+        (out2.values.pow(2).mean() + out2.confidence.mean()).backward()
+    finally:
+        torch.compiler.is_compiling = orig_is_compiling
+
+    assert torch.allclose(out1.values.detach(), out2.values.detach(), atol=1e-5)
+    tol = 5e-4 if dtype == "bfloat16" else 1e-4
+    for v1g, v2g in zip(st1.val_sums, st2.val_sums):
+        assert v1g.grad is not None and v2g.grad is not None
+        assert torch.allclose(v1g.grad.float(), v2g.grad.float(), atol=tol)
+    for m1g, m2g in zip(st1.masses, st2.masses):
+        assert m1g.grad is not None and m2g.grad is not None
+        assert torch.allclose(m1g.grad, m2g.grad, atol=1e-5)
+    assert q1.grad is not None and q2.grad is not None
+    assert torch.allclose(q1.grad, q2.grad, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype_spec", ["float32", "bfloat16", "int8", "int4", "mmap_int4"])
+def test_sparse_node_rms_updater_all_dtypes_and_edge_cases(tmp_path: Path, dtype_spec: str) -> None:
+    """SparseNodeRMSUpdater must handle all dtypes, mmap, blank preservation, weight/anchor decay, empty & NaN grads."""
+    torch.manual_seed(127)
+    is_mmap = dtype_spec.startswith("mmap_")
+    real_dt = dtype_spec.replace("mmap_", "") if is_mmap else dtype_spec
+    extra = {"offload_min_depth": 4, "mmap_dir": str(tmp_path / f"rms_{dtype_spec}")} if is_mmap else {}
+    cfg = LatticeConfig(key_dim=24, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), dtype=real_dt, **extra)
+    mem = DifferentiableLatticeMemory(cfg)
+    k = F.normalize(torch.randn(10, 24), dim=-1)
+    v_init = torch.randn(10, 32)
+    v_target = torch.randn(10, 32) * 2.0
+    mem.write(k, v_init)
+
+    init_out = mem.read(k).values.clone()
+    init_active = mem.active_slot_counts()
+
+    updater = SparseNodeRMSUpdater(
+        mem, lr=0.15, weight_decay=0.01, anchor_weight=0.02, capture_anchor=True
+    )
+    # Edge cases: empty leaves, empty indices, zero grad, and NaN/Inf grad must be clean no-ops!
+    assert updater.step_leaves([]) == 0
+    assert updater.step_level(0, torch.empty(0, dtype=torch.int64), torch.empty(0, 32)) == 0
+    assert updater.step_level(0, torch.tensor([0, 1]), torch.zeros(2, 32)) == 0
+    nan_g = torch.full((2, 32), float("nan"))
+    assert updater.step_level(0, torch.tensor([0, 1]), nan_g) == 0
+    assert torch.allclose(mem.read(k).values, init_out)
+
+    # Multi-step updates with preserve_blank_rows=True
+    for _ in range(12):
+        leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        ro = mem.read(k, sparse_leaves=leaves)
+        F.mse_loss(ro.values, v_target).backward()
+        updater.step_leaves(leaves, preserve_blank_rows=True)
+    assert mem.active_slot_counts() == init_active
+    assert F.mse_loss(mem.read(k).values, v_target).item() < F.mse_loss(init_out, v_target).item()
+
+    # Exact rollback restores pre-session output across all dtypes & mmap
+    updater.restore_anchor()
+    assert torch.allclose(mem.read(k).values, init_out, atol=2e-3)
+
+    # preserve_blank_rows=False activates a blank slot cleanly
+    blank_rows = torch.nonzero(
+        torch.tensor([i not in set(mem.active_indices(2).tolist()) for i in range(mem.table_sizes[2])]),
+        as_tuple=False,
+    ).squeeze(-1)
+    if blank_rows.numel() > 0:
+        b_slot = blank_rows[:1]
+        assert updater.step_level(2, b_slot, torch.ones(1, 32), preserve_blank_rows=False) == 1
+        m_after, _ = mem.read_rows_fp32(2, b_slot)
+        assert float(m_after[0].item()) >= 1.0
+    mem.close_mmap()
+
+
+@pytest.mark.parametrize(
+    "dtype_spec", ["float32", "bfloat16", "float16", "int8", "int4", "mmap_float16", "mmap_int4"]
+)
+def test_apply_staleness_decay_all_dtypes_and_int4_exact_zero_blank(tmp_path: Path, dtype_spec: str) -> None:
+    torch.manual_seed(131)
+    is_mmap = dtype_spec.startswith("mmap_")
+    real_dt = dtype_spec.replace("mmap_", "") if is_mmap else dtype_spec
+    extra = {"offload_min_depth": 4, "mmap_dir": str(tmp_path / f"dec_{dtype_spec}")} if is_mmap else {}
+    cfg = LatticeConfig(key_dim=24, value_dim=24, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), dtype=real_dt, **extra)
+    mem = DifferentiableLatticeMemory(cfg)
+    k = F.normalize(torch.randn(8, 24), dim=-1)
+    mem.write(k, torch.randn(8, 24) * 2.0)
+
+    before = mem.read(k).values.norm().item()
+    for _ in range(15):
+        mem.apply_staleness_decay((0.9, 0.9, 0.9))
+    after = mem.read(k).values.norm().item()
+    assert 0.0 < after < before
+
+    # Untouched int4 rows must remain exact 0.0 (packed 0x77)
+    if mem.config.is_int4:
+        for lvl in range(mem.num_levels):
+            active_set = set(mem.active_indices(lvl, eps=0.0).tolist())
+            blank_idx = [i for i in range(mem.table_sizes[lvl]) if i not in active_set][:32]
+            if blank_idx:
+                _, v_blank = mem.read_rows_fp32(lvl, torch.tensor(blank_idx, dtype=torch.int64))
+                assert torch.equal(v_blank, torch.zeros_like(v_blank))
+
+    with pytest.raises(ValueError, match="decay factors"):
+        mem.apply_staleness_decay((0.9,))
+    with pytest.raises(ValueError, match="non-negative"):
+        mem.apply_staleness_decay((-0.1, 0.9, 0.9))
+    mem.close_mmap()
+
+
+def test_clone_detached_isolates_mmap_and_quant_scales(tmp_path: Path) -> None:
+    """clone_detached() must NEVER alias mmap files or int4/int8 scale buffers."""
+    torch.manual_seed(137)
+    for dt, use_mmap in [("int8", False), ("int4", False), ("int4", True)]:
+        extra = {"offload_min_depth": 3, "mmap_dir": str(tmp_path / f"orig_{dt}_{use_mmap}")} if use_mmap else {}
+        cfg = LatticeConfig(key_dim=24, value_dim=24, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), dtype=dt, **extra)
+        orig = DifferentiableLatticeMemory(cfg)
+        k = F.normalize(torch.randn(10, 24), dim=-1)
+        orig.write(k, torch.randn(10, 24))
+        orig_out = orig.read(k).values.clone()
+
+        cloned = orig.clone_detached()
+        assert torch.allclose(cloned.read(k).values, orig_out, atol=1e-6)
+        if use_mmap:
+            assert cloned.config.mmap_dir != orig.config.mmap_dir
+
+        # Mutate clone aggressively -> original must stay 100% untouched!
+        cloned.write(k, torch.randn(10, 24) * 5.0)
+        cloned.apply_staleness_decay((0.5, 0.5, 0.5))
+        cloned.clear()
+        assert torch.allclose(orig.read(k).values, orig_out, atol=1e-6)
+        cloned.close_mmap()
+        orig.close_mmap()
+
+
+def test_combinatorial_unrank_k16_d2_to_d8_exactness() -> None:
+    """Verify combinatorial_unrank exact bijection across k=16, d=2..8."""
+    k = 16
+    for d in range(2, 9):
+        n_total = level_cardinality(d, k)
+        if n_total <= 20_000:
+            ranks = torch.arange(n_total, dtype=torch.int64)
+        else:
+            ranks = torch.unique(
+                torch.cat(
+                    [
+                        torch.arange(0, 512, dtype=torch.int64),
+                        torch.arange(n_total - 512, n_total, dtype=torch.int64),
+                        torch.linspace(0, n_total - 1, steps=4096, dtype=torch.int64),
+                    ]
+                )
+            )
+        coords = combinatorial_unrank(ranks, d, k)
+        assert coords.shape == (ranks.numel(), k)
+        assert bool((coords >= 0).all().item())
+        assert bool((coords.sum(dim=-1) == d).all().item())
+        assert torch.equal(combinatorial_rank(coords, d), ranks)
+
+
+def test_merge_memories_edge_cases_dtypes_mmap_and_residual_identity(tmp_path: Path) -> None:
+    """Verify merge_memories, merge_many, promote_delta_into, and ResidualLatticeMerger on edge cases, int4/int8, and mmap."""
+    torch.manual_seed(149)
+    for dt, use_mmap in [("float32", False), ("int8", False), ("int4", False), ("int4", True)]:
+        cfg_a = LatticeConfig(
+            key_dim=32, value_dim=24, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype=dt,
+            offload_min_depth=3 if use_mmap else None,
+            mmap_dir=str(tmp_path / f"ma_{dt}_{use_mmap}") if use_mmap else None,
+        )
+        cfg_b = LatticeConfig(
+            key_dim=32, value_dim=24, simplex_dim=10, num_paths=4, dyadic_depths=(2, 3, 4), dtype=dt,
+            offload_min_depth=3 if use_mmap else None,
+            mmap_dir=str(tmp_path / f"mb_{dt}_{use_mmap}") if use_mmap else None,
+        )
+        router = SharedSimplexRouter(cfg_a)
+        ma = DifferentiableLatticeMemory(cfg_a, router=router)
+        mb = DifferentiableLatticeMemory(cfg_b, router=router)
+        k_a = F.normalize(torch.randn(10, 32), dim=-1)
+        v_a = torch.randn(10, 24)
+        k_b = F.normalize(torch.randn(10, 32), dim=-1)
+        v_b = torch.randn(10, 24)
+
+        # Edge 1: empty A + populated B
+        mb.write(k_b, v_b)
+        m_empty_b = merge_memories(ma, mb)
+        assert torch.allclose(m_empty_b.read(k_b).values, mb.read(k_b).values, atol=1e-4)
+
+        # Edge 2: identical A == B preserves values (with slight occupancy shift from doubled mass)
+        ma.write(k_b, v_b)
+        m_same = merge_memories(ma, mb)
+        assert F.cosine_similarity(m_same.read(k_b).values, mb.read(k_b).values, dim=-1).mean().item() > 0.999
+
+        # Edge 3: merge_many with 1 (with non-1 weight), 2, and 3 memories
+        m_one = merge_many([mb], weights=[2.0])
+        assert F.cosine_similarity(m_one.read(k_b).values, mb.read(k_b).values, dim=-1).mean().item() > 0.998
+        ma.clear()
+        ma.write(k_a, v_a)
+        m_two = merge_many([ma, mb])
+        m_ref = merge_memories(ma, mb)
+        assert torch.allclose(m_two.read(k_a).values, m_ref.read(k_a).values, atol=1e-5)
+
+        # Edge 4: ResidualLatticeMerger zero-init exact identity (including mmap!)
+        rm = ResidualLatticeMerger(value_dim=24, num_levels=3, hidden_dim=32)
+        m_rm = rm.merge(ma, mb)
+        all_k = torch.cat([k_a, k_b], dim=0)
+        assert torch.allclose(m_rm.read(all_k).values, m_ref.read(all_k).values, atol=1e-5)
+
+        # Edge 5: promote_delta_into works in-place (including mmap!)
+        base_copy = ma.clone_detached()
+        promote_delta_into(base_copy, mb)
+        assert torch.allclose(base_copy.read(all_k).values, m_ref.read(all_k).values, atol=1e-4)
+
+        for obj in (ma, mb, m_empty_b, m_same, m_one, m_two, m_ref, m_rm, base_copy):
+            obj.close_mmap()
+
+
+@pytest.mark.parametrize(
+    "dtype_spec,vdim",
+    [("float32", 32), ("bfloat16", 32), ("int8", 32), ("int4", 33), ("mmap_int4", 33)],
+)
+def test_compression_all_dtypes_int4_mmap_and_config_preservation(
+    tmp_path: Path, dtype_spec: str, vdim: int
+) -> None:
+    """Verify prune, extract/apply/subtract delta, and atomic save/load across all dtypes, odd-dim int4, and mmap."""
+    torch.manual_seed(157)
+    is_mmap = dtype_spec.startswith("mmap_")
+    real_dt = dtype_spec.replace("mmap_", "") if is_mmap else dtype_spec
+    mmap_orig = tmp_path / f"orig_{dtype_spec}"
+    cfg = LatticeConfig(
+        key_dim=40,
+        value_dim=vdim,
+        simplex_dim=10,
+        num_paths=4,
+        dyadic_depths=(2, 3, 4),
+        alpha=0.12,
+        level_decays=(1.0, 0.98, 0.95),
+        router_hidden_dim=192,
+        router_num_layers=3,
+        state_conditioned_router=False,
+        router_temp=0.7,
+        step_top_k=3,
+        dtype=real_dt,
+        offload_min_depth=3 if is_mmap else None,
+        mmap_dir=str(mmap_orig) if is_mmap else None,
+        seed=99,
+    )
+    base = DifferentiableLatticeMemory(cfg)
+    k_base = F.normalize(torch.randn(16, 40), dim=-1)
+    base.write(k_base, torch.randn(16, vdim))
+    base_out = base.read(k_base).values.clone()
+
+    adapted = base.clone_detached()
+    k_new = F.normalize(torch.randn(10, 40), dim=-1)
+    adapted.write(k_new, torch.randn(10, vdim))
+    adapted_out_new = adapted.read(k_new).values.clone()
+
+    # 1. extract_sparse_delta(quantize=None) and quantize="int4" preserve accuracy
+    for q_mode in (None, "int4", "int8", "bf16"):
+        delta = extract_sparse_delta(adapted, base=base, quantize=q_mode)
+        assert delta.active_slots > 0
+        target = base.clone_detached()
+        apply_sparse_delta(target, delta)
+        cos_min = 0.97 if (q_mode == "int4" or real_dt == "int4") else 0.995
+        assert F.cosine_similarity(target.read(k_new).values, adapted_out_new, dim=-1).mean().item() > cos_min
+        subtract_sparse_delta(target, delta)
+        cos_rev = 0.98 if (q_mode == "int4" or real_dt == "int4") else 0.999
+        assert F.cosine_similarity(target.read(k_base).values, base_out, dim=-1).mean().item() > cos_rev
+        target.close_mmap()
+
+    # 2. Atomic save_compressed_lattice + weights_only=True load preserves ALL config fields & never mutates orig mmap
+    ckpt = tmp_path / f"ckpt_{dtype_spec}.pt"
+    save_compressed_lattice(adapted, ckpt, quantize=None, metadata={"tag": dtype_spec})
+    loaded_ram = load_compressed_lattice(ckpt)
+    assert loaded_ram.config.router_num_layers == 3
+    assert loaded_ram.config.state_conditioned_router is False
+    assert loaded_ram.config.step_top_k == 3
+    assert loaded_ram.config.router_hidden_dim == 192
+    assert loaded_ram.config.router_temp == pytest.approx(0.7)
+    assert loaded_ram.config.alpha == pytest.approx(0.12)
+    assert loaded_ram.config.level_decays == (1.0, 0.98, 0.95)
+    assert loaded_ram.config.seed == 99
+    assert F.cosine_similarity(loaded_ram.read(k_new).values, adapted_out_new, dim=-1).mean().item() > 0.995
+    # Verify original mmap dir was NOT modified/doubled by load!
+    assert torch.allclose(base.read(k_base).values, base_out, atol=1e-6)
+
+    if is_mmap:
+        fresh_mmap = tmp_path / f"reloaded_{dtype_spec}"
+        loaded_mm = load_compressed_lattice(ckpt, mmap_dir=fresh_mmap)
+        assert loaded_mm.is_level_offloaded(1) and loaded_mm.is_level_offloaded(2)
+        assert F.cosine_similarity(loaded_mm.read(k_new).values, adapted_out_new, dim=-1).mean().item() > 0.995
+        loaded_mm.close_mmap()
+
+    # 3. prune_lattice_by_energy works across all dtypes & mmap, and leaves pruned int4 rows exact 0.0
+    prune_target = adapted.clone_detached()
+    rep = prune_lattice_by_energy(prune_target, keep_fraction=0.5, keep_coarsest=True)
+    assert rep.after_active < rep.before_active
+    if real_dt == "int4":
+        for lvl in range(1, prune_target.num_levels):
+            active_set = set(prune_target.active_indices(lvl, eps=0.0).tolist())
+            blank_idx = [i for i in range(prune_target.table_sizes[lvl]) if i not in active_set][:64]
+            if blank_idx:
+                _, v_b = prune_target.read_rows_fp32(lvl, torch.tensor(blank_idx, dtype=torch.int64))
+                assert torch.equal(v_b, torch.zeros_like(v_b)), "Pruned int4 rows must decode to exact 0.0!"
+
+    # 4. LayeredLatticeBank propagates level_confidences & path_confidences from overlay when base is empty
+    empty_base = base.clone_detached(blank=True)
+    layered = LayeredLatticeBank(empty_base, overlays=[base])
+    l_out = layered.read(k_base)
+    assert l_out.level_confidences is not None and float(l_out.level_confidences.max().item()) > 0.0
+    assert l_out.path_confidences is not None and float(l_out.path_confidences.max().item()) > 0.0
+
+    for obj in (base, adapted, loaded_ram, prune_target, empty_base):
+        obj.close_mmap()
+
+
+
