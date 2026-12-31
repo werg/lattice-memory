@@ -105,6 +105,16 @@ def build_sweep_points(mode: str, *, mmap_dir: str | None) -> list[SweepPoint]:
             SweepPoint("NoKB-tiny", "dense", "tiny"),
             SweepPoint("NoKB-small", "dense", "small"),
             SweepPoint(
+                "NanoLattice-tiny-31M",
+                "lattice",
+                "tiny",
+                depths=(2, 3, 4, 5, 6, 7),
+                key_dim=256,
+                value_dim=128,
+                mem_dtype="bfloat16",
+                hyper_lora_rank=16,
+            ),
+            SweepPoint(
                 "NanoLattice-tiny-125M",
                 "lattice",
                 "tiny",

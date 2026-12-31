@@ -467,6 +467,11 @@ def test_multi_query_projector_increases_visitation_and_bandwidth() -> None:
     bank = mem_q4.retrieve_multi_query_bank(q4, mode="rich")
     # K_total = Q (4) * (L (4) + P (6)) = 40 rich multi-query neighborhood slots!
     assert bank.shared_payloads.shape == (1, 8, 40, 32)
+    bank_sum = mem_q4.retrieve_multi_query_bank(q4, mode="rich_sum")
+    # K_total = Q (4) * (1 + L (4) + P (6)) = 44 slots with exact full residual sum at slot 0 per query!
+    assert bank_sum.shared_payloads.shape == (1, 8, 44, 32)
+    ro_q0 = mem_q4.read(q4[:, 0, :])
+    assert torch.allclose(bank_sum.shared_payloads[0, :, 0, :].float(), ro_q0.values.float(), atol=1e-5)
     loss = (bank.shared_payloads.mean(dim=2).squeeze(0) - v).pow(2).mean() + 0.05 * mq.diversity_loss(q4)
     loss.backward()
     assert mq.proj.weight.grad is not None and mq.proj.weight.grad.abs().sum().item() > 0.0

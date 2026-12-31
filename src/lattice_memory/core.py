@@ -1002,10 +1002,18 @@ class LatticeReadout:
             return torch.zeros_like(self.values)
         return torch.stack(self.level_values[split:], dim=0).sum(dim=0)
 
-    def rich_slots(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(slots [..., K, value_dim], conf [..., K])`` with ``K = L + P`` rich neighborhood slots!"""
+    def rich_slots(self, *, include_sum: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(slots [..., K, value_dim], conf [..., K])`` with ``K = L + P`` (or ``1 + L + P`` if ``include_sum``).
+
+        When ``include_sum=True``, slot 0 is the exact reconstructed full-lattice residual sum ``self.values``
+        so softmax cross-attention channels can read the undiluted residual sum directly alongside per-level
+        and per-walk facets!
+        """
         parts_v: list[torch.Tensor] = []
         parts_c: list[torch.Tensor] = []
+        if include_sum:
+            parts_v.append(self.values.unsqueeze(-2))
+            parts_c.append(self.confidence.unsqueeze(-1))
         if self.level_values:
             parts_v.append(torch.stack(self.level_values, dim=-2))
             if self.level_confidences is not None:
@@ -2329,8 +2337,15 @@ class DifferentiableLatticeMemory(nn.Module):
         )
         k_norm = F.normalize(query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
 
-        if mode == "rich":
-            payloads, scores = out.rich_slots()
+        if mode == "rich_sum":
+            payloads, scores = out.rich_slots(include_sum=True)
+            depths_vec = torch.tensor(
+                [float(self.depths[-1]), *self.depths, *([self.depths[-1]] * self.config.num_paths)],
+                dtype=torch.float32,
+                device=query_keys.device,
+            )
+        elif mode == "rich":
+            payloads, scores = out.rich_slots(include_sum=False)
             depths_vec = torch.tensor(
                 [*self.depths, *([self.depths[-1]] * self.config.num_paths)],
                 dtype=torch.float32,

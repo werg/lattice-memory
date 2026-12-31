@@ -979,7 +979,7 @@ class NanoLatticeModel(BaseBenchModel):
         nn.init.normal_(self.val_recon_probe.weight, std=1.0 / math.sqrt(self.lattice_config.value_dim))
 
         target_layers = lm_config.upper_layers
-        rich_k = self.num_queries * (self.memory.num_levels + self.lattice_config.num_paths)
+        rich_k = self.num_queries * (1 + self.memory.num_levels + self.lattice_config.num_paths)
         max_slots = max(64, rich_k)
         ctx_dim = (
             int(channel_context_dim)
@@ -1021,26 +1021,35 @@ class NanoLatticeModel(BaseBenchModel):
             value_dim=self.lattice_config.value_dim,
             context_dim=ctx_dim,
             max_slots=max_slots,
-            init_gate=init_gate,
+            init_gate=max(0.50, init_gate * 3.0),
         )
 
-        # Warm-start slot priors toward cumulative curved-walk path slots (indices L..L+P-1 per query),
-        # with query 0 (canonical aligned facet) slightly prioritized at step 0 while all Q queries stay active.
+        # Warm-start slot priors toward the exact reconstructed full-lattice residual sum (slot 0 per query)
+        # alongside cumulative curved-walk path facets, with query 0 prioritized at step 0 while all Q stay active.
         l_cnt = self.memory.num_levels
         p_cnt = self.lattice_config.num_paths
-        per_q = l_cnt + p_cnt
+        per_q = 1 + l_cnt + p_cnt
         with torch.no_grad():
             for q_i in range(self.num_queries):
-                p_start = q_i * per_q + l_cnt
+                sum_pos = q_i * per_q
+                p_start = q_i * per_q + 1 + l_cnt
                 p_end = min(max_slots, q_i * per_q + per_q)
-                bias_val = 1.5 if q_i == 0 else 0.5
-                if p_start < p_end:
-                    self.kv_editor.slot_attn_logits[:, p_start:p_end] = bias_val
+                sum_bias = 2.0 if q_i == 0 else 0.8
+                path_bias = 0.6 if q_i == 0 else 0.2
+                if sum_pos < max_slots:
+                    self.kv_editor.slot_attn_logits[:, sum_pos] = sum_bias
                     if self.kv_editor.prefix_slot_attn_logits is not None:
-                        self.kv_editor.prefix_slot_attn_logits[:, :, p_start:p_end] = bias_val
-                    self.ffn_hyper_lora.slot_attn_logits[:, p_start:p_end] = bias_val
-                    self.control_projector.slot_attn_logits[:, p_start:p_end] = bias_val
-                    self.memory_token_reader.slot_attn_logits[p_start:p_end] = bias_val
+                        self.kv_editor.prefix_slot_attn_logits[:, :, sum_pos] = sum_bias
+                    self.ffn_hyper_lora.slot_attn_logits[:, sum_pos] = sum_bias
+                    self.control_projector.slot_attn_logits[:, sum_pos] = sum_bias
+                    self.memory_token_reader.slot_attn_logits[sum_pos] = sum_bias
+                if p_start < p_end:
+                    self.kv_editor.slot_attn_logits[:, p_start:p_end] = path_bias
+                    if self.kv_editor.prefix_slot_attn_logits is not None:
+                        self.kv_editor.prefix_slot_attn_logits[:, :, p_start:p_end] = path_bias
+                    self.ffn_hyper_lora.slot_attn_logits[:, p_start:p_end] = path_bias
+                    self.control_projector.slot_attn_logits[:, p_start:p_end] = path_bias
+                    self.memory_token_reader.slot_attn_logits[p_start:p_end] = path_bias
 
     def active_param_count(self) -> int:
         # Backbone + router + multi-query projector + 5 injection channels (excludes external lattice tables
@@ -1209,7 +1218,7 @@ class NanoLatticeModel(BaseBenchModel):
         disabled_channels: Sequence[str] | None = None,
     ) -> tuple[KBInjectionPayload, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         bsz, seq_len, _ = h_mid.shape
-        rich_k = self.num_queries * (self.memory.num_levels + self.lattice_config.num_paths)
+        rich_k = self.num_queries * (1 + self.memory.num_levels + self.lattice_config.num_paths)
         off = frozenset(disabled_channels) if disabled_channels else frozenset()
 
         if blank_kb:
@@ -1223,7 +1232,7 @@ class NanoLatticeModel(BaseBenchModel):
             multi_q_out = multi_q
             bank = self.memory.retrieve_multi_query_bank(
                 multi_q,
-                mode="rich",
+                mode="rich_sum",
                 state=kb_state,
                 sparse_leaves=sparse_leaves,
                 sparse_overlay=sparse_overlay,
