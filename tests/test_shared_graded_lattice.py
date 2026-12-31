@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -16,8 +17,10 @@ from lattice_memory import (
     LatticeConfig,
     LayeredLatticeBank,
     MultiOrderLatticeBank,
+    MultiQueryLatticeProjector,
     ResidualLatticeMerger,
     SharedSimplexRouter,
+    SparseNodeRMSUpdater,
     apply_sparse_delta,
     combinatorial_rank,
     combinatorial_unrank,
@@ -413,3 +416,95 @@ def test_strict_shape_mismatch_guards() -> None:
         mem.write(torch.randn(4, 32), torch.randn(4, 32))
     with pytest.raises(ValueError, match="Mismatched key/value batch size"):
         mem.write(torch.randn(4, 32), torch.randn(5, 16))
+
+
+def test_state_conditioned_residual_router_256d_and_gradients() -> None:
+    torch.manual_seed(61)
+    cfg = LatticeConfig(
+        key_dim=256,
+        value_dim=64,
+        simplex_dim=16,
+        num_paths=8,
+        dyadic_depths=(2, 3, 4, 5),
+        router_hidden_dim=512,
+        router_num_layers=3,
+        state_conditioned_router=True,
+        dtype="float32",
+    )
+    mem = DifferentiableLatticeMemory(cfg)
+    assert len(mem.router.res_blocks) == 2
+    assert mem.router.pos_to_step is not None
+    wk = torch.randn(12, 256, requires_grad=True)
+    wv = torch.randn(12, 64, requires_grad=True)
+    qk = (wk.detach() + 0.05 * torch.randn_like(wk)).requires_grad_(True)
+    ro, _ = mem.write_and_read(wk, wv, qk)
+    loss = F.mse_loss(ro.values, wv)
+    loss.backward()
+    assert mem.router.pos_to_step.weight.grad is not None
+    assert mem.router.pos_to_step.weight.grad.abs().sum().item() > 0.0
+    assert mem.router.res_blocks[0].up.weight.grad.abs().sum().item() > 0.0
+    assert mem.telemetry()["state_conditioned_router"] is True
+
+
+def test_multi_query_projector_increases_visitation_and_bandwidth() -> None:
+    torch.manual_seed(71)
+    cfg = LatticeConfig(key_dim=64, value_dim=32, simplex_dim=16, num_paths=6, dyadic_depths=(2, 3, 4, 5), dtype="float32")
+    mem_q1 = DifferentiableLatticeMemory(cfg)
+    mem_q4 = DifferentiableLatticeMemory(cfg, router=mem_q1.router)
+    mq = MultiQueryLatticeProjector(64, 64, num_queries=4, seed=71)
+
+    x = torch.randn(8, 64, requires_grad=True)
+    v = torch.randn(8, 32)
+    q4 = mq(x)  # (8, 4, 64)
+    assert q4.shape == (8, 4, 64)
+    assert torch.isfinite(mq.diversity_loss(q4))
+
+    mem_q1.write(x.detach(), v)
+    mem_q4.write(q4.detach().reshape(-1, 64), v.unsqueeze(1).expand(8, 4, 32).reshape(-1, 32))
+    # Q=4 visits significantly more fine nodes at d=5 than single-query!
+    assert mem_q4.active_slot_counts()[5] > mem_q1.active_slot_counts()[5] * 2
+
+    bank = mem_q4.retrieve_multi_query_bank(q4, mode="rich")
+    # K_total = Q (4) * (L (4) + P (6)) = 40 rich multi-query neighborhood slots!
+    assert bank.shared_payloads.shape == (1, 8, 40, 32)
+    loss = (bank.shared_payloads.mean(dim=2).squeeze(0) - v).pow(2).mean() + 0.05 * mq.diversity_loss(q4)
+    loss.backward()
+    assert mq.proj.weight.grad is not None and mq.proj.weight.grad.abs().sum().item() > 0.0
+
+
+def test_two_pass_streaming_build_mmap_zero_weight_skip_and_sparse_node_rms(tmp_path: Path) -> None:
+    torch.manual_seed(83)
+    mmap_dir = tmp_path / "mmap_v44"
+    cfg = LatticeConfig(
+        key_dim=64,
+        value_dim=48,
+        simplex_dim=16,
+        num_paths=6,
+        dyadic_depths=(2, 3, 4, 5),
+        dtype="int4",
+        offload_min_depth=5,
+        mmap_dir=str(mmap_dir),
+    )
+    mem = DifferentiableLatticeMemory(cfg)
+    batches = [(F.normalize(torch.randn(16, 64), dim=-1), torch.randn(16, 48)) for _ in range(4)]
+    mem.write_two_pass(batches, coarse_levels=2)
+    all_k = torch.cat([b[0] for b in batches], dim=0)
+    all_v = torch.cat([b[1] for b in batches], dim=0)
+
+    out = mem.read(all_k)
+    cos = F.cosine_similarity(out.values, all_v, dim=-1).mean().item()
+    assert cos > 0.95, f"Expected >0.95 cosine from 2-pass mmap int4 build, got {cos:.4f}"
+    # Zero-weight Kuhn vertex filtering skips majority of 16 vertices on mmap!
+    nz_frac = mem.telemetry()["mmap_nonzero_vertex_frac"][5]
+    assert nz_frac < 0.60, f"Expected zero-weight vertex skip < 0.60 on mmap d=5, got {nz_frac:.3f}"
+
+    # SparseNodeRMSUpdater: strictly 4 bytes/node state, updates both dense & mmap levels!
+    updater = SparseNodeRMSUpdater(mem, lr=0.05)
+    assert updater.state_bytes == cfg.total_slots() * 4
+    touched_idx = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    before_m, before_v = mem._mmap_tables[3]._read_unique(np.array([0, 1, 2, 3]), torch.device("cpu"))
+    n_updated = updater.step_level(3, touched_idx, torch.ones(4, 48))
+    assert n_updated == 4
+    after_m, after_v = mem._mmap_tables[3]._read_unique(np.array([0, 1, 2, 3]), torch.device("cpu"))
+    assert not torch.allclose(after_v, before_v)
+    assert bool((after_m >= 1.0).all().item())
