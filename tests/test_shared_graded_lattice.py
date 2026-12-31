@@ -563,3 +563,33 @@ def test_sparse_leaves_working_set_seesaw_and_rollback(tmp_path) -> None:
         f"Rollback mismatch: max diff {(rolled_back - init_out).abs().max().item()}"
     )
 
+
+def test_sparse_read_path_consensus_backward_is_nan_free_on_blank_paths() -> None:
+    """Backward through confidence / level_confidences / rich_slots must stay 100% NaN-free when paths hit blank cells."""
+    torch.manual_seed(92)
+    cfg = LatticeConfig(
+        key_dim=16,
+        value_dim=12,
+        simplex_dim=8,
+        dyadic_depths=(2, 3, 4),
+        num_paths=4,
+        dtype="float32",
+    )
+    mem = DifferentiableLatticeMemory(cfg)
+    # Write only 2 facts so most simplex paths have path_occ == 0.0.
+    mem.write(torch.randn(2, 16), torch.randn(2, 12))
+
+    q = torch.randn(3, 16, requires_grad=True)
+    with torch.autograd.detect_anomaly():
+        ro = mem.read(q)
+        assert bool((ro.path_confidences == 0.0).any().item()) or bool((ro.level_confidences < 1.0).any().item())
+        slots, scores = ro.rich_slots()
+        loss = slots.pow(2).mean() + scores.pow(2).mean() + ro.confidence.pow(2).mean()
+        loss.backward()
+
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+    for p in mem.router.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+

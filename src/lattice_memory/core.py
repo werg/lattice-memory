@@ -1146,7 +1146,12 @@ class DifferentiableLatticeMemory(nn.Module):
             occ = mass / (mass + float(self.config.alpha))
             path_occ = (bary_w * occ).sum(dim=-1)
             mean_occ = path_occ.mean(dim=-1)
-            path_consensus = (path_occ.clamp(min=0.0).sqrt().mean(dim=-1)) ** 2
+            safe_path_sqrt = torch.where(
+                path_occ > 0.0,
+                path_occ.clamp(min=1e-12).sqrt(),
+                torch.zeros_like(path_occ),
+            )
+            path_consensus = (safe_path_sqrt.mean(dim=-1)) ** 2
 
             # Exact scalar per-vertex weight for val_sum: scale * bary_w * occ / max(mass, 1e-6)
             eff_w = (bary_w * occ) / mass.clamp(min=1e-6)
@@ -1246,7 +1251,12 @@ class DifferentiableLatticeMemory(nn.Module):
 
         path_occ = (bary_w * occ).sum(dim=-1)
         mean_occ = path_occ.mean(dim=-1)
-        path_consensus = (path_occ.clamp(min=0.0).sqrt().mean(dim=-1)) ** 2
+        safe_path_sqrt = torch.where(
+            path_occ > 0.0,
+            path_occ.clamp(min=1e-12).sqrt(),
+            torch.zeros_like(path_occ),
+        )
+        path_consensus = (safe_path_sqrt.mean(dim=-1)) ** 2
         return level_val, path_val, mean_occ, path_occ, path_consensus
 
     def read(
