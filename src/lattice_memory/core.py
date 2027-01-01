@@ -572,7 +572,7 @@ class SparseNodeRMSUpdater:
         if flat_idx.numel() == 0:
             return 0
         dev = grad_val_sum.device
-        v_dim = self.mem.config.value_dim
+        v_dim = self.mem.config.level_value_dim(lvl)
         idx_np = flat_idx.reshape(-1).detach().cpu().numpy()
         grad_flat = grad_val_sum.reshape(-1, v_dim).float()
         uniq, inv = np.unique(idx_np, return_inverse=True)
@@ -694,7 +694,10 @@ class LatticeConfig:
     scratchpad_dim: int = 0  # working scratchpad width per walk (0 = auto min(value_dim, max(64, value_dim // 2)))
     walker_ffn_mult: float = 2.0  # SwiGLU hidden expansion ratio inside scratchpad & target FFNs
     nav_logit_bound: float = 3.0  # bounded residual content-dependent step modulation at l >= 1
-    early_exit_threshold: float = 0.0  # optional eval-only halt threshold in (0, 1] to skip deep mmap reads
+    num_node_facets: int = 4  # query+scratchpad-routed low-rank micro-expert facets per node (0/1 disables)
+    level_value_dims: tuple[int, ...] | None = None  # optional per-tier stored node widths (None -> uniform value_dim)
+    freeze_nav_levels: int = 0  # lock coarsest N already-populated nav levels during incremental online writes
+    early_exit_threshold: float = 0.0  # optional eval-only ACT halt threshold in (0, 1] to skip deep mmap reads
     router_temp: float = 0.5
     step_top_k: int = 2  # sparse fuzzy +1 step over top-k components per layer (2-3)
     dtype: str = "bfloat16"  # "float32" | "bfloat16" | "float16" | "int8" | "int4"
@@ -712,6 +715,8 @@ class LatticeConfig:
         self.scratchpad_dim = max(0, int(self.scratchpad_dim))
         self.walker_ffn_mult = max(0.5, float(self.walker_ffn_mult))
         self.nav_logit_bound = max(0.0, float(self.nav_logit_bound))
+        self.num_node_facets = max(1, int(self.num_node_facets))
+        self.freeze_nav_levels = max(0, int(self.freeze_nav_levels))
         self.early_exit_threshold = max(0.0, min(1.0, float(self.early_exit_threshold)))
         self.dyadic_depths = tuple(sorted(set(int(d) for d in self.dyadic_depths)))
         if not self.dyadic_depths or self.dyadic_depths[0] <= 0:
@@ -719,6 +724,14 @@ class LatticeConfig:
         if self.offload_min_depth is not None:
             self.offload_min_depth = int(self.offload_min_depth)
         n_lvl = len(self.dyadic_depths)
+        if self.level_value_dims is not None:
+            self.level_value_dims = tuple(int(v) for v in self.level_value_dims)
+            if len(self.level_value_dims) != n_lvl:
+                raise ValueError(
+                    f"level_value_dims length ({len(self.level_value_dims)}) must match dyadic_depths ({n_lvl})"
+                )
+            if any(v <= 0 for v in self.level_value_dims):
+                raise ValueError(f"level_value_dims must be positive integers, got {self.level_value_dims}")
         if self.level_decays is None:
             if n_lvl == 1:
                 self.level_decays = (1.0,)
@@ -736,6 +749,23 @@ class LatticeConfig:
         if self.scratchpad_dim > 0:
             return self.scratchpad_dim
         return min(self.value_dim, max(64, self.value_dim // 2))
+
+    @property
+    def resolved_level_value_dims(self) -> tuple[int, ...]:
+        if self.level_value_dims is not None:
+            return self.level_value_dims
+        return tuple(self.value_dim for _ in self.dyadic_depths)
+
+    @property
+    def has_variable_level_dims(self) -> bool:
+        return any(d != self.value_dim for d in self.resolved_level_value_dims)
+
+    def level_value_dim(self, lvl: int) -> int:
+        return self.resolved_level_value_dims[lvl]
+
+    def packed_level_value_dim(self, lvl: int) -> int:
+        d = self.level_value_dim(lvl)
+        return (d + 1) // 2 if self.is_int4 else d
 
     @property
     def depths(self) -> tuple[int, ...]:
@@ -778,7 +808,10 @@ class LatticeConfig:
         return sum(self.level_table_size(d) for d in self.dyadic_depths)
 
     def total_value_params(self) -> int:
-        return self.total_slots() * self.value_dim
+        return sum(
+            self.level_table_size(d) * self.level_value_dim(lvl)
+            for lvl, d in enumerate(self.dyadic_depths)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -794,6 +827,9 @@ class LatticeConfig:
             "scratchpad_dim": self.scratchpad_dim,
             "walker_ffn_mult": self.walker_ffn_mult,
             "nav_logit_bound": self.nav_logit_bound,
+            "num_node_facets": self.num_node_facets,
+            "level_value_dims": None if self.level_value_dims is None else list(self.level_value_dims),
+            "freeze_nav_levels": self.freeze_nav_levels,
             "early_exit_threshold": self.early_exit_threshold,
             "router_temp": self.router_temp,
             "step_top_k": self.step_top_k,
@@ -812,6 +848,8 @@ class LatticeConfig:
             d["dyadic_depths"] = tuple(int(x) for x in d["dyadic_depths"])
         if "level_decays" in d and d["level_decays"] is not None:
             d["level_decays"] = tuple(float(x) for x in d["level_decays"])
+        if "level_value_dims" in d and d["level_value_dims"] is not None:
+            d["level_value_dims"] = tuple(int(x) for x in d["level_value_dims"])
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         return cls(**{k: v for k, v in d.items() if k in valid})
 
@@ -879,10 +917,14 @@ class SharedSimplexRouter(nn.Module):
         self.out_norm = nn.LayerNorm(hidden)
         self.fc2 = nn.Linear(hidden, out_dim)
 
-        # Cumulative position conditioning + closed-loop scratchpad navigation conditioning (always on for L > 1)
+        # Cumulative position conditioning + per-level gated closed-loop scratchpad navigation (always on for L > 1)
         if self.num_levels > 1:
             self.pos_to_step: nn.Linear | None = nn.Linear(self.simplex_dim, self.simplex_dim * self.num_levels, bias=False)
             self.nav_to_step: nn.Linear | None = nn.Linear(self.scratchpad_dim, self.simplex_dim * self.num_levels, bias=False)
+            # Upper-heavy learned per-level navigation gate: coarse/mid tiers steer strongly, leaf tiers stay anchored
+            self.nav_level_logits: nn.Parameter | None = nn.Parameter(
+                torch.linspace(1.0, -0.5, self.num_levels, dtype=torch.float32)
+            )
             with torch.no_grad():
                 self.pos_to_step.weight.copy_(
                     torch.randn(self.simplex_dim * self.num_levels, self.simplex_dim, generator=gen)
@@ -893,6 +935,7 @@ class SharedSimplexRouter(nn.Module):
         else:
             self.pos_to_step = None
             self.nav_to_step = None
+            self.nav_level_logits = None
 
         with torch.no_grad():
             self.fc1.weight.copy_(torch.randn(hidden, config.key_dim, generator=gen) / math.sqrt(config.key_dim))
@@ -961,7 +1004,12 @@ class SharedSimplexRouter(nn.Module):
                     s_norm = scratchpad.float() * torch.rsqrt(
                         scratchpad.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6
                     )
-                    logits_l = logits_l + self.nav_logit_bound * torch.tanh(F.linear(s_norm, w_nav))
+                    nav_gate = (
+                        torch.sigmoid(self.nav_level_logits.float()[lvl])
+                        if self.nav_level_logits is not None
+                        else 1.0
+                    )
+                    logits_l = logits_l + (nav_gate * self.nav_logit_bound) * torch.tanh(F.linear(s_norm, w_nav))
             s_l = self._sparse_step_softmax(logits_l)
             inc = s_l * deltas[lvl]
             u_curr = inc if u_prev is None else (u_prev + inc)
@@ -1065,19 +1113,66 @@ class LatticeValueWalker(nn.Module):
     def __init__(self, config: LatticeConfig, *, router_hidden_dim: int) -> None:
         super().__init__()
         self.value_dim = config.value_dim
+        self.level_dims: tuple[int, ...] = config.resolved_level_value_dims
         self.scratchpad_dim = config.resolved_scratchpad_dim
         self.router_hidden_dim = int(router_hidden_dim)
         self.num_levels = len(config.dyadic_depths)
         self.num_paths = config.num_paths
+        self.num_node_facets = max(1, int(config.num_node_facets))
         self.alpha = float(config.alpha)
         ffn_h_s = max(32, int(round(self.scratchpad_dim * float(config.walker_ffn_mult))))
         ffn_h_v = max(64, int(round(self.scratchpad_dim * float(config.walker_ffn_mult))))
 
         gen = torch.Generator().manual_seed(config.seed + 7919)
 
-        # 1. Query context & query+scratchpad-conditioned FiLM modulation (zero-B init -> exact 1.0 at step 0)
+        # 0. Optional per-tier width adapters (nn.Identity when level_dims[lvl] == value_dim; bias-free semi-orth otherwise)
+        read_projs: list[nn.Module] = []
+        write_projs: list[nn.Module] = []
+        for d_l in self.level_dims:
+            if d_l == self.value_dim:
+                read_projs.append(nn.Identity())
+                write_projs.append(nn.Identity())
+            else:
+                rp = nn.Linear(d_l, self.value_dim, bias=False)
+                wp = nn.Linear(self.value_dim, d_l, bias=False)
+                with torch.no_grad():
+                    big = max(d_l, self.value_dim)
+                    small = min(d_l, self.value_dim)
+                    raw = torch.randn(big, small, generator=gen, dtype=torch.float32)
+                    q_mat, _ = torch.linalg.qr(raw, mode="reduced")  # (big, small) orthonormal columns
+                    if d_l <= self.value_dim:
+                        # q_mat is (value_dim, d_l): rp.weight = q_mat, wp.weight = q_mat.T -> wp(rp(x)) == x
+                        rp.weight.copy_(q_mat)
+                        wp.weight.copy_(q_mat.t())
+                    else:
+                        # q_mat is (d_l, value_dim): rp.weight = q_mat.T, wp.weight = q_mat -> rp(wp(v)) == v
+                        rp.weight.copy_(q_mat.t())
+                        wp.weight.copy_(q_mat)
+                read_projs.append(rp)
+                write_projs.append(wp)
+        self.level_read_projs = nn.ModuleList(read_projs)
+        self.level_write_projs = nn.ModuleList(write_projs)
+
+        # 1. Per-level depth embedding + query context + FiLM + multi-facet micro-expert node extraction
+        self.level_emb = nn.Parameter(
+            torch.randn(self.num_levels, self.scratchpad_dim, generator=gen) * 0.10
+        )
         self.q_proj = nn.Linear(self.router_hidden_dim, self.scratchpad_dim, bias=False)
         self.film_proj = nn.Linear(self.scratchpad_dim, self.value_dim, bias=False)
+        if self.num_node_facets > 1:
+            self.facet_rank = max(8, min(32, self.scratchpad_dim // 4))
+            self.facet_router: nn.Linear | None = nn.Linear(self.scratchpad_dim, self.num_node_facets, bias=False)
+            self.facet_down: nn.Linear | None = nn.Linear(
+                self.value_dim, self.num_node_facets * self.facet_rank, bias=False
+            )
+            self.facet_up: nn.Linear | None = nn.Linear(
+                self.num_node_facets * self.facet_rank, self.value_dim, bias=False
+            )
+        else:
+            self.facet_rank = 0
+            self.facet_router = None
+            self.facet_down = None
+            self.facet_up = None
 
         # 2. Upper-heavy scratchpad SwiGLU residual FFN (strictly bias-free -> exact 0.0 on blank slots)
         self.val_to_scratch = nn.Linear(self.value_dim, self.scratchpad_dim, bias=False)
@@ -1096,7 +1191,7 @@ class LatticeValueWalker(nn.Module):
         self.path_v = nn.Linear(self.scratchpad_dim, self.scratchpad_dim, bias=False)
         self.path_out = nn.Linear(self.scratchpad_dim, self.scratchpad_dim, bias=False)
 
-        # 4. Lower-heavy gated target SwiGLU FFN + explicit erase/override gate (Option 2: no naive linear highway!)
+        # 4. Lower-heavy gated target SwiGLU FFN + explicit erase/override gate + differentiable ACT halt gate
         self.val_to_target = nn.Linear(self.value_dim, self.value_dim, bias=False)
         self.target_to_ctx = nn.Linear(self.value_dim, self.scratchpad_dim, bias=False)
         self.t_gate_up = nn.Linear(4 * self.scratchpad_dim, 2 * ffn_h_v, bias=False)
@@ -1117,6 +1212,17 @@ class LatticeValueWalker(nn.Module):
                 / math.sqrt(self.router_hidden_dim)
             )
             self.film_proj.weight.zero_()
+            if self.facet_router is not None and self.facet_down is not None and self.facet_up is not None:
+                self.facet_router.weight.copy_(
+                    torch.randn(self.num_node_facets, self.scratchpad_dim, generator=gen)
+                    / math.sqrt(self.scratchpad_dim)
+                )
+                self.facet_down.weight.copy_(
+                    torch.randn(self.num_node_facets * self.facet_rank, self.value_dim, generator=gen)
+                    / math.sqrt(self.value_dim)
+                )
+                # Zero-B init on facet_up -> exact step-0 identity & exact 0.0 on blank slots, instant step-1 grad!
+                self.facet_up.weight.zero_()
             self.val_to_scratch.weight.copy_(
                 torch.randn(self.scratchpad_dim, self.value_dim, generator=gen) / math.sqrt(self.value_dim)
             )
@@ -1125,7 +1231,7 @@ class LatticeValueWalker(nn.Module):
                 / math.sqrt(3 * self.scratchpad_dim)
             )
             # Small non-zero init on s_down & path_out keeps scratchpad alive on populated slots at step 0,
-            # giving instant step-1 gradients into nav_to_step, film_proj, depth_gate_proj, erase_proj, and t_down!
+            # giving instant step-1 gradients into nav_to_step, film_proj, depth_gate_proj, erase_proj, halt_proj, and t_down!
             self.s_down.weight.copy_(
                 torch.randn(self.scratchpad_dim, ffn_h_s, generator=gen) * (0.15 / math.sqrt(ffn_h_s))
             )
@@ -1152,6 +1258,18 @@ class LatticeValueWalker(nn.Module):
             self.erase_proj.weight.zero_()
             self.halt_proj.weight.zero_()
 
+    def project_level_read(self, lvl: int, x: torch.Tensor) -> torch.Tensor:
+        proj = self.level_read_projs[lvl]
+        if isinstance(proj, nn.Identity):
+            return x.float()
+        return F.linear(x.float(), proj.weight.float())
+
+    def project_level_write(self, lvl: int, x: torch.Tensor) -> torch.Tensor:
+        proj = self.level_write_projs[lvl]
+        if isinstance(proj, nn.Identity):
+            return x.float()
+        return F.linear(x.float(), proj.weight.float())
+
     def project_query(self, h_q: torch.Tensor) -> torch.Tensor:
         with _disable_autocast(h_q.device):
             return F.linear(h_q.float(), self.q_proj.weight.float())
@@ -1174,29 +1292,51 @@ class LatticeValueWalker(nn.Module):
     def step_level(
         self,
         lvl: int,
-        pv_raw: torch.Tensor,  # (..., P, Dv)
+        pv_raw: torch.Tensor,  # (..., P, d_l)
         path_occ: torch.Tensor,  # (..., P)
         scratchpad: torch.Tensor,  # (..., P, Ds)
         target_state: torch.Tensor,  # (..., P, Dv)
         q_ctx: torch.Tensor,  # (..., Ds)
         alpha: float | None = None,
+        rem_budget: torch.Tensor | None = None,  # (..., P) remaining ACT depth budget in (0, 1]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Advance scratchpad + target state through level ``lvl``.
 
-        Returns ``(next_scratchpad, next_target_state, step_delta, lv_out, halt_prob)``.
+        Returns ``(next_scratchpad, next_target_state, step_delta, lv_out, halt_step)`` where
+        ``halt_step`` has shape ``(..., P)`` and represents this level's differentiable ACT halt
+        probability (exact ``0.0`` on blank slots; callers track ``rem_budget = rem_budget * (1 - halt_step)``).
         """
         dev = pv_raw.device
         eff_alpha = self.alpha if alpha is None else float(alpha)
+        cpu_eval_fast = (not self.training) and (not torch.is_grad_enabled()) and (dev.type == "cpu")
         with _disable_autocast(dev):
-            pv_f = pv_raw.float()
+            pv_f = self.project_level_read(lvl, pv_raw)
             occ_f = path_occ.float().clamp(min=0.0)
-            q_exp = q_ctx.float().unsqueeze(-2)  # (..., 1, Ds)
+            lvl_e = self.level_emb.float()[lvl]
+            q_exp = q_ctx.float().unsqueeze(-2) + lvl_e  # (..., 1, Ds)
             s_prev = scratchpad.float()
 
-            # 1. Query + scratchpad-conditioned FiLM extraction (exact 0.0 on blank slots)
+            # 1. Query + scratchpad-conditioned FiLM + multi-facet micro-expert node extraction (exact 0.0 on blank)
             film_in = q_exp + _rms_norm_zero_safe(s_prev)
-            film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.float()))
-            pv_cond = pv_f * film_mod
+            if (not cpu_eval_fast) or bool(self.film_proj.weight.any().item()):
+                film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.float()))
+                pv_cond = pv_f * film_mod
+            else:
+                pv_cond = pv_f
+            if (
+                self.facet_router is not None
+                and self.facet_down is not None
+                and self.facet_up is not None
+                and ((not cpu_eval_fast) or bool(self.facet_up.weight.any().item()))
+            ):
+                f_weights = F.softmax(F.linear(film_in, self.facet_router.weight.float()), dim=-1)  # (..., P, F)
+                f_hidden = F.linear(pv_f, self.facet_down.weight.float()).reshape(
+                    *pv_f.shape[:-1], self.num_node_facets, self.facet_rank
+                )
+                f_sel = (f_hidden * f_weights.unsqueeze(-1)).reshape(
+                    *pv_f.shape[:-1], self.num_node_facets * self.facet_rank
+                )
+                pv_cond = pv_cond + F.linear(f_sel, self.facet_up.weight.float())
 
             # 2. Level-specialized upper-heavy scratchpad SwiGLU residual update (bias-free, occ-gated)
             read_s = F.linear(pv_cond, self.val_to_scratch.weight.float())
@@ -1220,33 +1360,39 @@ class LatticeValueWalker(nn.Module):
                 mixed = torch.matmul(w_p, v_p)
                 s_curr = s_curr + F.linear(mixed, self.path_out.weight.float())
 
-            # 4. Option-2 Level-specialized gated target SwiGLU update + explicit erase/override gate
-            # Upper levels have small w_t (focus on scratchpad/navigation); lower levels have high w_t
-            # (write sharp content and can explicitly erase/override stale coarse priors via erase_g!).
+            # 4. Option-2 Level-specialized gated target SwiGLU update + erase gate + ACT confidence depth budget
             s_t = _rms_norm_zero_safe(s_curr)
             t_prev = target_state.float()
-            t_ctx = F.linear(_rms_norm_zero_safe(t_prev), self.target_to_ctx.weight.float())
-            t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
-            t_gu = F.linear(t_in, self.t_gate_up.weight.float())
-            t_g, t_u = t_gu.chunk(2, dim=-1)
-            dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.float())
             w_t = torch.sigmoid(self.target_level_logits.float()[lvl])
-            dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.float()))
-            # Gated write (scaled by w_t so upper levels don't dump blurry averages into output!)
-            write_g = w_t * dyn_gate
-            # Occupancy-gated erase/override gate (exact 0.0 on blank slots; smooth ~0.047 gentle decay at init;
-            # saturates to ~0.99 when a deeper exception fires to cleanly erase a stale coarse prior!)
-            erase_g = occ_f.unsqueeze(-1) * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.float()) - 3.0)
-            content_v = F.linear(pv_cond, self.val_to_target.weight.float()) + occ_f.unsqueeze(-1) * dy
-            step_delta = write_g * content_v - erase_g * t_prev
+            if (not cpu_eval_fast) or bool(self.depth_gate_proj.weight.any().item()):
+                dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.float()))
+            else:
+                dyn_gate = 1.0
+            rem_u = 1.0 if rem_budget is None else rem_budget.float().unsqueeze(-1)
+            write_g = w_t * dyn_gate * rem_u
+            content_v = F.linear(pv_cond, self.val_to_target.weight.float())
+            if (not cpu_eval_fast) or bool(self.t_down.weight.any().item()):
+                t_ctx = F.linear(_rms_norm_zero_safe(t_prev), self.target_to_ctx.weight.float())
+                t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
+                t_gu = F.linear(t_in, self.t_gate_up.weight.float())
+                t_g, t_u = t_gu.chunk(2, dim=-1)
+                dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.float())
+                content_v = content_v + occ_f.unsqueeze(-1) * dy
+            if (not cpu_eval_fast) or bool(self.erase_proj.weight.any().item()):
+                erase_g = occ_f.unsqueeze(-1) * rem_u * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.float()) - 3.0)
+                step_delta = write_g * content_v - erase_g * t_prev
+            else:
+                erase_g = occ_f.unsqueeze(-1) * rem_u * (1.0 / (1.0 + math.exp(3.0)))
+                step_delta = write_g * content_v - erase_g * t_prev
             next_target = t_prev + step_delta
 
-            # 5. Occupancy-weighted path pooling & eval halt confidence
+            # 5. Occupancy-weighted path pooling & end-to-end differentiable ACT halt step probability
             lv_out = self.pool_paths(step_delta, occ_f, eff_alpha)
-            active_p = (occ_f > 1e-6).to(torch.float32)
-            halt_p = torch.sigmoid(F.linear(s_t, self.halt_proj.weight.float())).squeeze(-1) * active_p
-            halt_prob = halt_p.mean(dim=-1)
-            return s_curr, next_target, step_delta, lv_out, halt_prob
+            if (not cpu_eval_fast) or bool(self.halt_proj.weight.any().item()):
+                halt_step = occ_f * torch.sigmoid(F.linear(s_t, self.halt_proj.weight.float()).squeeze(-1) - 4.0)
+            else:
+                halt_step = occ_f * (1.0 / (1.0 + math.exp(4.0)))
+            return s_curr, next_target, step_delta, lv_out, halt_step
 
 
 class MultiQueryLatticeProjector(nn.Module):
@@ -1400,15 +1546,17 @@ class DifferentiableLatticeMemory(nn.Module):
         self.register_buffer("_binom", build_binomial_table(max_n=max_n, max_k=max_k), persistent=False)
 
         self.table_sizes: tuple[int, ...] = tuple(self.config.level_table_size(d) for d in self.depths)
+        self.level_dims: tuple[int, ...] = self.config.resolved_level_value_dims
         self._mmap_tables: dict[int, _MmapLevelTable] = {}
         self._owned_temp_mmap_dir: Path | None = None
-        packed_dim = self.config.packed_value_dim()
 
         for lvl, (d, size) in enumerate(zip(self.depths, self.table_sizes)):
+            v_dim_l = self.config.level_value_dim(lvl)
+            packed_dim = self.config.packed_level_value_dim(lvl)
             if self.config.is_offloaded(d):
                 assert self.config.mmap_dir is not None
                 self._mmap_tables[lvl] = _MmapLevelTable(
-                    Path(self.config.mmap_dir), d, size, self.config.value_dim, self.config.dtype
+                    Path(self.config.mmap_dir), d, size, v_dim_l, self.config.dtype
                 )
                 self.register_buffer(f"mass_{lvl}", torch.empty(0, dtype=torch.float32), persistent=False)
                 self.register_buffer(f"val_sum_{lvl}", torch.empty((0, packed_dim), dtype=self.storage_dtype), persistent=False)
@@ -1423,6 +1571,15 @@ class DifferentiableLatticeMemory(nn.Module):
                     self.register_buffer(f"val_scale_{lvl}", torch.ones(size, dtype=torch.float32))
                 else:
                     self.register_buffer(f"val_scale_{lvl}", torch.empty(0, dtype=torch.float32), persistent=False)
+
+    def lock_navigation_levels(self, num_levels: int) -> None:
+        """Lock coarsest ``num_levels`` already-populated navigation tiers against online write drift."""
+        self.config.freeze_nav_levels = max(0, min(int(num_levels), self.num_levels))
+
+    def _is_level_populated(self, lvl: int) -> bool:
+        if self.is_level_offloaded(lvl):
+            return self._mmap_tables[lvl].active_count(eps=1e-6) > 0
+        return bool((self.mass_table(lvl) > 1e-6).any().item())
 
     def is_level_offloaded(self, lvl: int) -> bool:
         return lvl in self._mmap_tables
@@ -1443,7 +1600,7 @@ class DifferentiableLatticeMemory(nn.Module):
         if self.config.is_int4:
             sc = self.val_scale_table(lvl)
             assert sc is not None
-            return dequantize_int4_rows(raw, sc, self.config.value_dim)
+            return dequantize_int4_rows(raw, sc, self.config.level_value_dim(lvl))
         if self.config.is_int8:
             sc = self.val_scale_table(lvl)
             assert sc is not None
@@ -1469,7 +1626,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 for i, s in enumerate(self.table_sizes)
             ),
             val_sums=tuple(
-                None if self.is_level_offloaded(i) else torch.zeros((s, self.config.value_dim), dtype=dt, device=dev)
+                None if self.is_level_offloaded(i) else torch.zeros((s, self.config.level_value_dim(i)), dtype=dt, device=dev)
                 for i, s in enumerate(self.table_sizes)
             ),
             val_scales=tuple(None for _ in range(self.num_levels)),
@@ -1526,7 +1683,7 @@ class DifferentiableLatticeMemory(nn.Module):
         if n_rows == 0:
             return (
                 torch.empty((0,), dtype=torch.float32, device=dev),
-                torch.empty((0, self.config.value_dim), dtype=torch.float32, device=dev),
+                torch.empty((0, self.config.level_value_dim(lvl)), dtype=torch.float32, device=dev),
             )
         if self.is_level_offloaded(lvl):
             if idx_np is None:
@@ -1543,7 +1700,7 @@ class DifferentiableLatticeMemory(nn.Module):
         raw_v = self.val_sum_table(lvl)[idx_t]
         sc_tbl = self.val_scale_table(lvl)
         if self.config.is_int4 and sc_tbl is not None:
-            v_old = dequantize_int4_rows(raw_v, sc_tbl[idx_t], self.config.value_dim)
+            v_old = dequantize_int4_rows(raw_v, sc_tbl[idx_t], self.config.level_value_dim(lvl))
         elif self.config.is_int8 and sc_tbl is not None:
             v_old = raw_v.float() * sc_tbl[idx_t].float().unsqueeze(-1)
         else:
@@ -1649,7 +1806,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 tbl = self._mmap_tables[lvl]
                 tbl.clear()
                 if src_v.dtype == torch.uint8 and src_sc is not None:
-                    v32 = dequantize_int4_rows(src_v, src_sc, self.config.value_dim)
+                    v32 = dequantize_int4_rows(src_v, src_sc, self.config.level_value_dim(lvl))
                 elif src_v.dtype == torch.int8 and src_sc is not None:
                     v32 = src_v.float() * src_sc.float().unsqueeze(-1)
                 else:
@@ -1672,7 +1829,7 @@ class DifferentiableLatticeMemory(nn.Module):
                     sc_dst.copy_(src_sc)
                 continue
             if src_v.dtype == torch.uint8 and src_sc is not None:
-                v32 = dequantize_int4_rows(src_v, src_sc, self.config.value_dim)
+                v32 = dequantize_int4_rows(src_v, src_sc, self.config.level_value_dim(lvl))
             elif src_v.dtype == torch.int8 and src_sc is not None:
                 v32 = src_v.float() * src_sc.float().unsqueeze(-1)
             else:
@@ -1746,9 +1903,9 @@ class DifferentiableLatticeMemory(nn.Module):
     def _read_unique_from_state(
         self, lvl: int, uniq_idx: torch.Tensor, state: LatticeMemoryState
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gather detached float32 ``(masses [U], val_sums [U, Dv])`` for unique node IDs (all dtypes + mmap)."""
+        """Gather detached float32 ``(masses [U], val_sums [U, d_l])`` for unique node IDs (all dtypes + mmap)."""
         dev = uniq_idx.device
-        v_dim = self.config.value_dim
+        v_dim = self.config.level_value_dim(lvl)
         if self.is_level_offloaded(lvl) or state.masses[lvl] is None or state.val_sums[lvl] is None:
             uniq_np = uniq_idx.detach().cpu().numpy()
             return self._mmap_tables[lvl]._read_unique(uniq_np, dev)
@@ -1779,7 +1936,7 @@ class DifferentiableLatticeMemory(nn.Module):
         """Read one layer -> (level_val [N, m], path_val [N, P, m], mean_occ [N], path_occ [N, P], path_cons [N])."""
         N, P, k = slot_idx.shape
         dev = slot_idx.device
-        v_dim = self.config.value_dim
+        v_dim = self.config.level_value_dim(lvl)
         flat_idx = slot_idx.reshape(-1)
         flat_bw = bary_w.reshape(-1)
         scale = self.level_scales()[lvl]
@@ -2085,6 +2242,7 @@ class DifferentiableLatticeMemory(nn.Module):
 
             scratchpad = torch.zeros((N, P, self.walker.scratchpad_dim), dtype=torch.float32, device=dev)
             target_state = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=dev)
+            rem_budget = torch.ones((N, P), dtype=torch.float32, device=dev)
             total_val = torch.zeros((N, self.config.value_dim), dtype=torch.float32, device=dev)
             path_occ_acc = torch.zeros((N, P), dtype=torch.float32, device=dev)
             occ_acc = torch.zeros(N, dtype=torch.float32, device=dev)
@@ -2104,9 +2262,11 @@ class DifferentiableLatticeMemory(nn.Module):
                 _, pv_raw, lo, po, lc = self._read_level_from_state(
                     lvl, slot_idx, bary_w, st, sparse_leaves=sparse_leaves, sparse_overlay=sparse_overlay
                 )
-                scratchpad, target_state, _, lv, halt_prob = self.walker.step_level(
-                    lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                scratchpad, target_state, _, lv, halt_step = self.walker.step_level(
+                    lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                 )
+                rem_budget = rem_budget * (1.0 - halt_step)
+                halted_prob = (1.0 - rem_budget).mean(dim=-1)
                 total_val = total_val + lv
                 path_occ_acc = path_occ_acc + po
                 occ_acc = occ_acc + lo
@@ -2120,7 +2280,7 @@ class DifferentiableLatticeMemory(nn.Module):
                     can_early_exit
                     and (lvl + 1 < self.num_levels)
                     and N > 0
-                    and bool((halt_prob >= self.config.early_exit_threshold).all().item())
+                    and bool((halted_prob >= self.config.early_exit_threshold).all().item())
                 ):
                     z_v = torch.zeros((*lead_shape, self.config.value_dim), dtype=torch.float32, device=dev)
                     z_c = torch.zeros(lead_shape, dtype=torch.float32, device=dev)
@@ -2170,6 +2330,7 @@ class DifferentiableLatticeMemory(nn.Module):
         apply_decay: bool = False,
         differentiable: bool = True,
         level_range: tuple[int, int] | None = None,  # (start_lvl, end_lvl) exclusive for 2-pass corpus build!
+        freeze_nav_levels: int | None = None,
     ) -> LatticeMemoryState:
         """Single-pass top-down closed-loop residual write along all P curved walks."""
         if keys.shape[-1] != self.config.key_dim:
@@ -2191,6 +2352,7 @@ class DifferentiableLatticeMemory(nn.Module):
             else weights.reshape(N).float().clamp(min=0.0)
         )
         start_lvl, end_lvl = (0, self.num_levels) if level_range is None else level_range
+        eff_freeze = self.config.freeze_nav_levels if freeze_nav_levels is None else max(0, int(freeze_nav_levels))
         alpha = float(self.config.alpha)
 
         ctx = nullcontext() if differentiable else torch.no_grad()
@@ -2199,10 +2361,10 @@ class DifferentiableLatticeMemory(nn.Module):
             q_ctx = self.walker.project_query(h_q)
             P = self.config.num_paths
             k = self.config.simplex_dim
-            v_dim = self.config.value_dim
             residual = flat_v.float()
             scratchpad = torch.zeros((N, P, self.walker.scratchpad_dim), dtype=torch.float32, device=dev)
-            target_state = torch.zeros((N, P, v_dim), dtype=torch.float32, device=dev)
+            target_state = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=dev)
+            rem_budget = torch.ones((N, P), dtype=torch.float32, device=dev)
             u_curr: torch.Tensor | None = None
 
             new_masses: list[torch.Tensor | None] = []
@@ -2210,24 +2372,32 @@ class DifferentiableLatticeMemory(nn.Module):
             new_scales: list[torch.Tensor | None] = []
 
             for lvl in range(self.num_levels):
+                v_dim = self.config.level_value_dim(lvl)
                 p_l, u_curr, _ = self.router.step_at_level(
                     base_logits[:, :, lvl, :], lvl, u_curr, scratchpad
                 )
                 slot_idx, bary_w = self._kuhn_rank_level(p_l, lvl)
 
-                # Frozen shallow prefix (Pass 2 of 2-pass build): read existing converged level & subtract residual!
-                if lvl < start_lvl or lvl >= end_lvl:
+                # Frozen shallow prefix (Pass 2 or locked navigation tier): read existing level & subtract residual!
+                nav_locked = (
+                    lvl < eff_freeze
+                    and base.masses[lvl] is not None
+                    and bool((base.masses[lvl] > 1e-6).any().item())
+                )
+                if lvl < start_lvl or lvl >= end_lvl or nav_locked:
                     new_masses.append(base.masses[lvl])
                     new_val_sums.append(base.val_sums[lvl])
                     new_scales.append(base.val_scales[lvl] if lvl < len(base.val_scales) else None)
-                    if lvl < start_lvl:
+                    if lvl < start_lvl or (nav_locked and lvl + 1 < end_lvl):
                         _, pv_raw, _, po, _ = self._read_level_from_state(lvl, slot_idx, bary_w, base)
-                        scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                        scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                         )
+                        rem_budget = rem_budget * (1.0 - halt_step)
                         residual = residual - pred_l
                     continue
 
+                res_l = self.walker.project_level_write(lvl, residual)
                 size = self.table_sizes[lvl]
                 decay = float(self.config.level_decays[lvl]) if apply_decay else 1.0
                 touch_w = bary_w * w_sample[:, None, None]
@@ -2235,7 +2405,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 flat_tw = touch_w.reshape(-1)
 
                 if self.is_level_offloaded(lvl):
-                    r_exp = residual[:, None, None, :].expand(N, P, k, v_dim).reshape(-1, v_dim)
+                    r_exp = res_l[:, None, None, :].expand(N, P, k, v_dim).reshape(-1, v_dim)
                     m_flat, vs_flat = self._mmap_tables[lvl].scatter_update(
                         flat_idx, flat_tw, flat_tw.unsqueeze(-1) * r_exp, decay=decay
                     )
@@ -2249,9 +2419,10 @@ class DifferentiableLatticeMemory(nn.Module):
                         val_mean = val_u / mass_u.clamp(min=1e-6).unsqueeze(-1)
                         po = (bary_w * occ_u).sum(dim=-1)
                         pv_raw = torch.einsum("npk,npkm->npm", bary_w * occ_u, val_mean) * self.level_scales()[lvl]
-                        scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                        scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                         )
+                        rem_budget = rem_budget * (1.0 - halt_step)
                         residual = residual - pred_l
                     continue
 
@@ -2286,7 +2457,7 @@ class DifferentiableLatticeMemory(nn.Module):
                         if u_len > 1:
                             offsets[1:] = torch.cumsum(counts[:-1], dim=0)
                         agg_dv = F.embedding_bag(
-                            sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                            sup_ids[order], res_l, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
                         )
 
                         old_m_u = m_new[uniq_idx]
@@ -2324,13 +2495,14 @@ class DifferentiableLatticeMemory(nn.Module):
                             masses=tuple(new_masses), val_sums=tuple(new_val_sums), val_scales=tuple(new_scales)
                         )
                         _, pv_raw, _, po, _ = self._read_level_from_state(lvl, slot_idx, bary_w, lvl_state)
-                        scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                        scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                         )
+                        rem_budget = rem_budget * (1.0 - halt_step)
                         residual = residual - pred_l
                     continue
 
-                r_exp = residual[:, None, None, :].expand(N, P, k, v_dim).reshape(-1, v_dim)
+                r_exp = res_l[:, None, None, :].expand(N, P, k, v_dim).reshape(-1, v_dim)
                 m_old = base_m.float() * decay
                 if base_v.dtype == torch.uint8 and base_sc is not None:
                     vs_old = dequantize_int4_rows(base_v, base_sc, v_dim) * decay
@@ -2356,9 +2528,10 @@ class DifferentiableLatticeMemory(nn.Module):
                         masses=tuple(new_masses), val_sums=tuple(new_val_sums), val_scales=tuple(new_scales)
                     )
                     _, pv_raw, _, po, _ = self._read_level_from_state(lvl, slot_idx, bary_w, lvl_state)
-                    scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                    scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                     )
+                    rem_budget = rem_budget * (1.0 - halt_step)
                     residual = residual - pred_l
 
         return LatticeMemoryState(
@@ -2374,6 +2547,7 @@ class DifferentiableLatticeMemory(nn.Module):
         weights: torch.Tensor | None = None,
         apply_decay: bool = False,
         level_range: tuple[int, int] | None = None,
+        freeze_nav_levels: int | None = None,
     ) -> None:
         """Sparse in-place online closed-loop top-down residual write (ZERO full-table copy!)."""
         if keys.shape[-1] != self.config.key_dim:
@@ -2388,13 +2562,13 @@ class DifferentiableLatticeMemory(nn.Module):
         if N == 0:
             return
         dev = flat_k.device
-        v_dim = self.config.value_dim
         w_sample = (
             torch.ones(N, dtype=torch.float32, device=dev)
             if weights is None
             else weights.reshape(N).float().clamp(min=0.0)
         )
         start_lvl, end_lvl = (0, self.num_levels) if level_range is None else level_range
+        eff_freeze = self.config.freeze_nav_levels if freeze_nav_levels is None else max(0, int(freeze_nav_levels))
         P = self.config.num_paths
         k = self.config.simplex_dim
         alpha = float(self.config.alpha)
@@ -2405,26 +2579,31 @@ class DifferentiableLatticeMemory(nn.Module):
             q_ctx = self.walker.project_query(h_q)
             residual = flat_v.float()
             scratchpad = torch.zeros((N, P, self.walker.scratchpad_dim), dtype=torch.float32, device=dev)
-            target_state = torch.zeros((N, P, v_dim), dtype=torch.float32, device=dev)
+            target_state = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=dev)
+            rem_budget = torch.ones((N, P), dtype=torch.float32, device=dev)
             u_curr: torch.Tensor | None = None
             scales = self.level_scales()
             n_bags = N * P
 
             for lvl in range(self.num_levels):
+                v_dim = self.config.level_value_dim(lvl)
                 p_l, u_curr, _ = self.router.step_at_level(
                     base_logits[:, :, lvl, :], lvl, u_curr, scratchpad
                 )
                 slot_idx, bary_w = self._kuhn_rank_level(p_l, lvl)
 
-                if lvl < start_lvl or lvl >= end_lvl:
-                    if lvl < start_lvl:
+                nav_locked = lvl < eff_freeze and self._is_level_populated(lvl)
+                if lvl < start_lvl or lvl >= end_lvl or nav_locked:
+                    if lvl < start_lvl or (nav_locked and lvl + 1 < end_lvl):
                         _, pv_raw, _, po, _ = self._read_level_from_state(lvl, slot_idx, bary_w, st)
-                        scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                        scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                            lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                         )
+                        rem_budget = rem_budget * (1.0 - halt_step)
                         residual = residual - pred_l
                     continue
 
+                res_l = self.walker.project_level_write(lvl, residual)
                 decay = float(self.config.level_decays[lvl]) if apply_decay else 1.0
                 touch_w = bary_w * w_sample[:, None, None]
                 flat_idx = slot_idx.reshape(-1)
@@ -2449,7 +2628,7 @@ class DifferentiableLatticeMemory(nn.Module):
                         if u_len > 1:
                             offsets[1:] = torch.cumsum(counts[:-1], dim=0)
                         agg_dv = F.embedding_bag(
-                            sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                            sup_ids[order], res_l, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
                         )
                         uniq_np = uniq_idx.detach().cpu().numpy()
                         old_m, old_v = tbl._read_unique(uniq_np, dev)
@@ -2476,9 +2655,10 @@ class DifferentiableLatticeMemory(nn.Module):
                                 .reshape(N, P, v_dim)
                                 * scales[lvl]
                             )
-                            scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                                lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                            scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                                lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                             )
+                            rem_budget = rem_budget * (1.0 - halt_step)
                             residual = residual - pred_l
                     continue
 
@@ -2509,7 +2689,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 if u_len > 1:
                     offsets[1:] = torch.cumsum(counts[:-1], dim=0)
                 agg_dv = F.embedding_bag(
-                    sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                    sup_ids[order], res_l, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
                 )
 
                 old_m = m_tbl[uniq_idx].float()
@@ -2559,9 +2739,10 @@ class DifferentiableLatticeMemory(nn.Module):
                         .reshape(N, P, v_dim)
                         * scales[lvl]
                     )
-                    scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                    scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                     )
+                    rem_budget = rem_budget * (1.0 - halt_step)
                     residual = residual - pred_l
 
     @torch.no_grad()
@@ -2612,15 +2793,16 @@ class DifferentiableLatticeMemory(nn.Module):
             raise ValueError(f"Mismatched key/value batch size: {flat_k.shape[0]} vs {flat_v.shape[0]}")
         N = flat_k.shape[0]
         dev = flat_k.device
-        v_dim = self.config.value_dim
         if N == 0:
             empty_i = torch.empty(0, dtype=torch.int64, device=dev)
             empty_m = torch.empty(0, dtype=torch.float32, device=dev)
-            empty_v = torch.empty((0, v_dim), dtype=torch.float32, device=dev)
             return SparseLatticeOverlay(
                 sorted_ids=tuple(empty_i for _ in range(self.num_levels)),
                 delta_masses=tuple(empty_m for _ in range(self.num_levels)),
-                delta_val_sums=tuple(empty_v for _ in range(self.num_levels)),
+                delta_val_sums=tuple(
+                    torch.empty((0, self.config.level_value_dim(i)), dtype=torch.float32, device=dev)
+                    for i in range(self.num_levels)
+                ),
             )
 
         base = self.current_state() if base_state is None else base_state
@@ -2642,13 +2824,15 @@ class DifferentiableLatticeMemory(nn.Module):
             q_ctx = self.walker.project_query(h_q)
             residual = flat_v.float()
             scratchpad = torch.zeros((N, P, self.walker.scratchpad_dim), dtype=torch.float32, device=dev)
-            target_state = torch.zeros((N, P, v_dim), dtype=torch.float32, device=dev)
+            target_state = torch.zeros((N, P, self.config.value_dim), dtype=torch.float32, device=dev)
+            rem_budget = torch.ones((N, P), dtype=torch.float32, device=dev)
             u_curr: torch.Tensor | None = None
             scales = self.level_scales()
             alpha = float(self.config.alpha)
             n_bags = N * P
 
             for lvl in range(self.num_levels):
+                v_dim = self.config.level_value_dim(lvl)
                 p_l, u_curr, _ = self.router.step_at_level(
                     base_logits[:, :, lvl, :], lvl, u_curr, scratchpad
                 )
@@ -2663,6 +2847,7 @@ class DifferentiableLatticeMemory(nn.Module):
                     dv_list.append(torch.empty((0, v_dim), dtype=torch.float32, device=dev))
                     continue
 
+                res_l = self.walker.project_level_write(lvl, residual)
                 act_idx = flat_idx[nz_pos]
                 act_tw = flat_tw[nz_pos]
                 sup_ids = torch.div(nz_pos, P * k, rounding_mode="floor")
@@ -2676,7 +2861,7 @@ class DifferentiableLatticeMemory(nn.Module):
                 if u_len > 1:
                     offsets[1:] = torch.cumsum(counts[:-1], dim=0)
                 agg_dv = F.embedding_bag(
-                    sup_ids[order], residual, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
+                    sup_ids[order], res_l, offsets=offsets, mode="sum", per_sample_weights=act_tw[order]
                 )
                 sorted_ids_list.append(uniq_idx)
                 dm_list.append(agg_dm)
@@ -2703,9 +2888,10 @@ class DifferentiableLatticeMemory(nn.Module):
                         .reshape(N, P, v_dim)
                         * scales[lvl]
                     )
-                    scratchpad, target_state, _, pred_l, _ = self.walker.step_level(
-                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha
+                    scratchpad, target_state, _, pred_l, halt_step = self.walker.step_level(
+                        lvl, pv_raw, po, scratchpad, target_state, q_ctx, alpha, rem_budget=rem_budget
                     )
+                    rem_budget = rem_budget * (1.0 - halt_step)
                     residual = residual - pred_l
 
         return SparseLatticeOverlay(
@@ -2777,6 +2963,9 @@ class DifferentiableLatticeMemory(nn.Module):
             "consecutive_dag": self.config.is_consecutive,
             "neural_walker": True,
             "scratchpad_dim": self.walker.scratchpad_dim,
+            "num_node_facets": self.walker.num_node_facets,
+            "level_value_dims": list(self.level_dims),
+            "freeze_nav_levels": self.config.freeze_nav_levels,
             "nav_logit_bound": self.config.nav_logit_bound,
             "early_exit_threshold": self.config.early_exit_threshold,
             "router_hidden_dim": self.router.hidden_dim,
@@ -2792,8 +2981,10 @@ class DifferentiableLatticeMemory(nn.Module):
             "total_slots": total_slots,
             "active_slots": active_slots,
             "deep_table_load_factor": loads[self.depths[-1]],
-            "total_value_params": total_slots * self.config.value_dim,
-            "active_value_params": active_slots * self.config.value_dim,
+            "total_value_params": sum(sz * self.config.level_value_dim(i) for i, sz in enumerate(self.table_sizes)),
+            "active_value_params": sum(
+                counts[d] * self.config.level_value_dim(i) for i, d in enumerate(self.depths)
+            ),
         }
 
     def retrieve_bank(

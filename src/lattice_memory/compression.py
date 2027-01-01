@@ -142,9 +142,9 @@ class SparseDeltaLattice:
                 masses=item["masses"].to(dtype=torch.float32),
                 val_sums=item["val_sums"],
                 val_scales=item.get("val_scales"),
-                value_dim=cfg.value_dim,
+                value_dim=cfg.level_value_dim(lvl_i),
             )
-            for item in payload["levels"]
+            for lvl_i, item in enumerate(payload["levels"])
         )
         delta = cls(
             config=cfg,
@@ -157,11 +157,18 @@ class SparseDeltaLattice:
 
 def compute_lattice_footprint(mem: DifferentiableLatticeMemory, *, eps: float = 1e-6) -> LatticeFootprint:
     total = sum(mem.table_sizes)
-    active = sum(mem.active_slot_counts(eps=eps).values())
-    row_val_bytes = mem.config.packed_value_dim() * int(torch.tensor([], dtype=mem.storage_dtype).element_size())
+    counts = mem.active_slot_counts(eps=eps)
+    active = sum(counts.values())
+    elem_bytes = int(torch.tensor([], dtype=mem.storage_dtype).element_size())
     scale_bytes = 4 if (mem.config.is_int8 or mem.config.is_int4) else 0
-    dense_bytes = int(total * (4 + scale_bytes + row_val_bytes))
-    sparse_bytes = int(active * (8 + 4 + scale_bytes + row_val_bytes))
+    dense_bytes = sum(
+        int(sz * (4 + scale_bytes + mem.config.packed_level_value_dim(i) * elem_bytes))
+        for i, sz in enumerate(mem.table_sizes)
+    )
+    sparse_bytes = sum(
+        int(counts[d] * (8 + 4 + scale_bytes + mem.config.packed_level_value_dim(i) * elem_bytes))
+        for i, d in enumerate(mem.depths)
+    )
     sparsity = 1.0 - (active / max(total, 1))
     return LatticeFootprint(
         total_slots=total,
@@ -231,11 +238,11 @@ def extract_sparse_delta(
     if base is not None and (target.depths != base.depths or target.table_sizes != base.table_sizes):
         raise ValueError("extract_sparse_delta requires target and base with matching depths and table_sizes")
     dev = target.level_logits.device
-    v_dim = target.config.value_dim
     q_mode = None if quantize is None else quantize.lower()
     levels: list[SparseLevelData] = []
 
     for lvl, (d, size) in enumerate(zip(target.depths, target.table_sizes)):
+        v_dim = target.config.level_value_dim(lvl)
         idx_t = target.active_indices(lvl, eps=0.0, device=dev)
         if base is not None:
             idx_b = base.active_indices(lvl, eps=0.0, device=dev)
@@ -312,10 +319,10 @@ def apply_sparse_delta(
         raise ValueError(f"Delta has {len(delta.levels)} levels, expected {target.num_levels}")
     dev = target.level_logits.device
     s = float(scale)
-    v_dim = target.config.value_dim
     for lvl, sp in enumerate(delta.levels):
         if sp.indices.numel() == 0:
             continue
+        v_dim = target.config.level_value_dim(lvl)
         idx = sp.indices.to(device=dev, dtype=torch.int64)
         old_m, old_v = target.read_rows_fp32(lvl, idx, device=dev)
         new_m = (old_m + sp.masses.to(device=dev, dtype=torch.float32) * s).clamp(min=0.0)

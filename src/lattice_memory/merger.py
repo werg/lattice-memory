@@ -73,6 +73,7 @@ class _SparseLevelMerge:
     parent_shift_b: torch.Tensor  # (O, m) fp32 shift pushed down from lvl-1 into B
     has_children_a: torch.Tensor  # (O,) fp32 indicator whether A can absorb pushdown at lvl+1
     has_children_b: torch.Tensor  # (O,) fp32 indicator whether B can absorb pushdown at lvl+1
+    walker: Any | None = None
 
 
 def _salience_merge_overlap(
@@ -127,12 +128,18 @@ def _sparse_push_delta_to_children(
     tensor is ever materialized!
     """
     dev = child_mass.device
-    v_dim = mem.config.value_dim
+    v_dim_p = mem.config.level_value_dim(parent_lvl)
+    v_dim_c = mem.config.level_value_dim(child_lvl)
     if delta_idx.numel() == 0 or child_idx.numel() == 0:
         return (
             torch.empty((0,), dtype=torch.int64, device=dev),
-            torch.empty((0, v_dim), dtype=torch.float32, device=dev),
+            torch.empty((0, v_dim_c), dtype=torch.float32, device=dev),
         )
+    if v_dim_p != v_dim_c:
+        delta_vals = mem.walker.project_level_write(
+            child_lvl, mem.walker.project_level_read(parent_lvl, delta_vals)
+        )
+    v_dim = v_dim_c
 
     d_child = mem.depths[child_lvl]
     d_parent = mem.depths[parent_lvl]
@@ -215,9 +222,9 @@ def _iter_analytical_merge_levels(
     """Stream sparse level-by-level smart salience+pushdown merge with O(active_per_level * m) RAM."""
     if mem_a.depths != mem_b.depths or mem_a.table_sizes != mem_b.table_sizes:
         raise ValueError("merge_memories requires matching depths and table_sizes")
-    if mem_a.config.value_dim != mem_b.config.value_dim:
+    if mem_a.config.resolved_level_value_dims != mem_b.config.resolved_level_value_dims:
         raise ValueError(
-            f"merge_memories requires matching value_dim ({mem_a.config.value_dim} vs {mem_b.config.value_dim})"
+            f"merge_memories requires matching level_value_dims ({mem_a.config.resolved_level_value_dims} vs {mem_b.config.resolved_level_value_dims})"
         )
     wa = float(weight_a)
     wb = float(weight_b)
@@ -225,20 +232,25 @@ def _iter_analytical_merge_levels(
         raise ValueError(f"merge weights must be non-negative, got weight_a={wa}, weight_b={wb}")
 
     dev = device or mem_a.level_logits.device
-    v_dim = mem_a.config.value_dim
     alpha = float(mem_a.config.alpha)
     scales = mem_a.level_scales().detach().float()
     target_w = torch.sigmoid(mem_a.walker.target_level_logits.detach().float()).to(scales.device)
-    eff_scales = scales * target_w
+    halt_keep = 1.0 - float(torch.sigmoid(torch.tensor(-4.0)).item())
+    rem_at_lvl = torch.tensor(
+        [halt_keep**i for i in range(mem_a.num_levels)], dtype=torch.float32, device=scales.device
+    )
+    eff_scales = scales * target_w * rem_at_lvl
     # Baseline target retention across one level step (matching walker's -3.0 erase-bias prior).
     erase_keep = 1.0 - float(torch.sigmoid(torch.tensor(-3.0)).item())
 
+    v_dim_0 = mem_a.config.level_value_dim(0)
     push_idx_a = torch.empty((0,), dtype=torch.int64, device=dev)
-    push_val_a = torch.empty((0, v_dim), dtype=torch.float32, device=dev)
+    push_val_a = torch.empty((0, v_dim_0), dtype=torch.float32, device=dev)
     push_idx_b = torch.empty((0,), dtype=torch.int64, device=dev)
-    push_val_b = torch.empty((0, v_dim), dtype=torch.float32, device=dev)
+    push_val_b = torch.empty((0, v_dim_0), dtype=torch.float32, device=dev)
 
     for lvl in range(mem_a.num_levels):
+        v_dim = mem_a.config.level_value_dim(lvl)
         idx_a = mem_a.active_indices(lvl, eps=0.0, device=dev) if wa > 0.0 else torch.empty((0,), dtype=torch.int64, device=dev)
         idx_b = mem_b.active_indices(lvl, eps=0.0, device=dev) if wb > 0.0 else torch.empty((0,), dtype=torch.int64, device=dev)
         ma_act, va_act = mem_a.read_rows_fp32(lvl, idx_a, device=dev)
@@ -428,6 +440,7 @@ def _iter_analytical_merge_levels(
             parent_shift_b=p_shift_b,
             has_children_a=has_ch_a,
             has_children_b=has_ch_b,
+            walker=mem_a.walker,
         )
 
 
@@ -578,12 +591,27 @@ class ResidualLatticeMerger(nn.Module):
             nn.init.zeros_(head.bias)
 
     def _compute_overlap_correction(
-        self, res: _SparseLevelMerge, dev: torch.device
+        self,
+        res: _SparseLevelMerge,
+        dev: torch.device,
+        *,
+        walker: Any | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(new_mm_ov [O], new_vm_ov [O, Dv])`` for overlapping nodes at ``res.lvl``."""
-        va_mean = res.va_ov / res.ma_ov.clamp(min=1e-6).unsqueeze(-1)
-        vb_mean = res.vb_ov / res.mb_ov.clamp(min=1e-6).unsqueeze(-1)
-        vm_mean = res.vm_ov / res.mm_ov.clamp(min=1e-6).unsqueeze(-1)
+        """Return ``(new_mm_ov [O], new_vm_ov [O, d_l])`` for overlapping nodes at ``res.lvl``."""
+        va_raw = res.va_ov / res.ma_ov.clamp(min=1e-6).unsqueeze(-1)
+        vb_raw = res.vb_ov / res.mb_ov.clamp(min=1e-6).unsqueeze(-1)
+        vm_raw = res.vm_ov / res.mm_ov.clamp(min=1e-6).unsqueeze(-1)
+        ps_a_raw = res.parent_shift_a.to(dev)
+        ps_b_raw = res.parent_shift_b.to(dev)
+        need_proj = walker is not None and int(va_raw.shape[-1]) != self.value_dim
+        if need_proj:
+            va_mean = walker.project_level_read(res.lvl, va_raw)
+            vb_mean = walker.project_level_read(res.lvl, vb_raw)
+            vm_mean = walker.project_level_read(res.lvl, vm_raw)
+            ps_a = walker.project_level_read(res.lvl, ps_a_raw)
+            ps_b = walker.project_level_read(res.lvl, ps_b_raw)
+        else:
+            va_mean, vb_mean, vm_mean, ps_a, ps_b = va_raw, vb_raw, vm_raw, ps_a_raw, ps_b_raw
         v_diff = va_mean - vb_mean
         v_abs_diff = v_diff.abs()
         v_prod = va_mean * vb_mean
@@ -603,8 +631,8 @@ class ResidualLatticeMerger(nn.Module):
                 vm_mean,
                 v_abs_diff,
                 v_prod,
-                res.parent_shift_a.to(dev),
-                res.parent_shift_b.to(dev),
+                ps_a,
+                ps_b,
                 cos_ab,
                 norm_a,
                 norm_b,
@@ -629,7 +657,9 @@ class ResidualLatticeMerger(nn.Module):
         delta_v = self.delta_head(h)
         mass_scale = torch.exp(0.7 * torch.tanh(self.mass_head(h).squeeze(-1)))
         new_mm = res.mm_ov * mass_scale
-        new_vm_mean = vm_mean + arb_shift + delta_v
+        corr_canon = arb_shift + delta_v
+        corr_lvl = walker.project_level_write(res.lvl, corr_canon) if need_proj else corr_canon
+        new_vm_mean = vm_raw + corr_lvl
         return new_mm, new_mm.unsqueeze(-1) * new_vm_mean
 
     def forward_state(
@@ -655,13 +685,14 @@ class ResidualLatticeMerger(nn.Module):
 
         for res in level_results:
             size = mem_a.table_sizes[res.lvl]
+            v_dim_l = mem_a.config.level_value_dim(res.lvl)
             m_m = torch.zeros(size, dtype=torch.float32, device=dev)
-            v_m = torch.zeros((size, v_dim), dtype=torch.float32, device=dev)
+            v_m = torch.zeros((size, v_dim_l), dtype=torch.float32, device=dev)
             if res.union_idx.numel() > 0:
                 m_m[res.union_idx] = res.mm_u
                 v_m[res.union_idx] = res.vm_u
             if res.ov_idx.numel() > 0:
-                new_mm, new_vm = self._compute_overlap_correction(res, dev)
+                new_mm, new_vm = self._compute_overlap_correction(res, dev, walker=mem_a.walker)
                 m_corr = m_m.index_put((res.ov_idx,), new_mm)
                 v_corr = v_m.index_put((res.ov_idx,), new_vm)
                 out_masses.append(m_corr)
@@ -697,6 +728,8 @@ class ResidualLatticeMerger(nn.Module):
     def compute_overlay_from_base(
         self,
         level_results: Sequence[_SparseLevelMerge],
+        *,
+        walker: Any | None = None,
     ) -> Any:
         """Build a differentiable O(overlap) ``SparseLatticeOverlay`` (both mass & value deltas)."""
         from lattice_memory.core import SparseLatticeOverlay
@@ -706,15 +739,17 @@ class ResidualLatticeMerger(nn.Module):
         delta_masses: list[torch.Tensor] = []
         delta_val_sums: list[torch.Tensor] = []
         for res in level_results:
+            v_dim_l = int(res.vm_u.shape[-1])
             if res.ov_idx.numel() > 0:
-                new_mm, new_vm = self._compute_overlap_correction(res, dev)
+                eff_walker = walker if walker is not None else res.walker
+                new_mm, new_vm = self._compute_overlap_correction(res, dev, walker=eff_walker)
                 sorted_ids.append(res.ov_idx)
                 delta_masses.append(new_mm - res.mm_ov)
                 delta_val_sums.append(new_vm - res.vm_ov)
             else:
                 sorted_ids.append(torch.empty(0, dtype=torch.int64, device=dev))
                 delta_masses.append(torch.empty(0, dtype=torch.float32, device=dev))
-                delta_val_sums.append(torch.empty((0, self.value_dim), dtype=torch.float32, device=dev))
+                delta_val_sums.append(torch.empty((0, v_dim_l), dtype=torch.float32, device=dev))
         return SparseLatticeOverlay(
             sorted_ids=tuple(sorted_ids),
             delta_masses=tuple(delta_masses),
@@ -733,7 +768,7 @@ class ResidualLatticeMerger(nn.Module):
         base_mem, level_results = self.prepare_overlay_base(
             mem_a, mem_b, weight_a=weight_a, weight_b=weight_b
         )
-        return base_mem, self.compute_overlay_from_base(level_results)
+        return base_mem, self.compute_overlay_from_base(level_results, walker=mem_a.walker)
 
     @torch.no_grad()
     def merge(
@@ -755,7 +790,7 @@ class ResidualLatticeMerger(nn.Module):
             mm_u = res.mm_u
             vm_u = res.vm_u
             if res.ov_idx.numel() > 0:
-                new_mm, new_vm = self._compute_overlap_correction(res, dev)
+                new_mm, new_vm = self._compute_overlap_correction(res, dev, walker=mem_a.walker)
                 ov_pos = torch.searchsorted(res.union_idx, res.ov_idx)
                 mm_u = mm_u.clone()
                 vm_u = vm_u.clone()

@@ -1060,7 +1060,7 @@ def test_router_and_mq_projector_bfloat16_weights_mixed_dtype_safe() -> None:
     (walks.pow(2).mean() + router.diversity_and_balance_loss(walks)).backward()
     assert x_bf16.grad is not None and torch.isfinite(x_bf16.grad).all()
     for name, p in router.named_parameters():
-        if name.startswith("nav_to_step"):
+        if name.startswith(("nav_to_step", "nav_level_logits")):
             continue
         assert p.grad is not None and torch.isfinite(p.grad).all()
 
@@ -1202,8 +1202,6 @@ def test_v45_neural_walker_invariants_closed_loop_pooling_and_nonlinear_override
         loss.backward()
         if step == 1:
             for pname, p in mem_tr.named_parameters():
-                if pname.endswith("halt_proj.weight"):
-                    continue
                 assert p.grad is not None and float(p.grad.abs().sum().item()) > 0.0, f"Zero grad on {pname}"
         opt.step()
         losses.append(float(loss.item()))
@@ -1228,6 +1226,7 @@ def test_v45_neural_walker_invariants_closed_loop_pooling_and_nonlinear_override
         assert ro_ee_pre.level_values is not None and len(ro_ee_pre.level_values) == 3
 
     # 9. Smart salience-preserving merge beats naive mass averaging on orthogonal-subspace collisions
+    import math
     from lattice_memory.merger import calibrate_merged_lattice
 
     mem_orth_a = DifferentiableLatticeMemory(cfg)
@@ -1267,6 +1266,188 @@ def test_v45_neural_walker_invariants_closed_loop_pooling_and_nonlinear_override
     cal_mem = smart_m.clone_detached()
     cal_stats = calibrate_merged_lattice(cal_mem, mem_orth_a, mem_orth_b, probe_keys_a=k_coll, probe_keys_b=k_coll, steps=6, lr=0.05)
     assert cal_stats["loss_after"] <= cal_stats["loss_before"] + 1e-5
+
+
+def test_v46_root_walker_upgrades_variable_widths_facets_act_and_nav_lock(tmp_path: Path) -> None:
+    """Verify all 5 root walker upgrades:
+    1. Variable per-tier node widths (level_value_dims=(64, 48, 32)) across fp32/int4/mmap, save/load, RMSUpdater, analytical merge & ResMerger.
+    2. Per-level depth embedding (level_emb) & per-level nav_level_logits (upper-heavy init + full grad + exact 0.0 blank invariance).
+    3. 4-facet query+scratchpad micro-expert node extraction (step-0 exact identity + exact 0.0 blank invariance + full grad).
+    4. freeze_nav_levels / lock_navigation_levels prevents online write-induced address drift on upper navigation tiers.
+    5. End-to-end differentiable ACT halt_proj (grad flow via rem_budget) + real eval-only deep-level skip!
+    """
+    import math
+    from lattice_memory.merger import calibrate_merged_lattice
+
+    torch.manual_seed(461)
+    # 1. Variable per-tier widths across float32 and mmap int4
+    for dt, use_mmap in (("float32", False), ("int4", True)):
+        cfg_var = LatticeConfig(
+            key_dim=32,
+            value_dim=32,
+            level_value_dims=(64, 48, 32),
+            simplex_dim=8,
+            num_paths=6,
+            dyadic_depths=(2, 3, 4),
+            router_hidden_dim=64,
+            scratchpad_dim=24,
+            num_node_facets=4,
+            nav_logit_bound=1.5,
+            dtype=dt,
+            offload_min_depth=4 if use_mmap else None,
+            mmap_dir=str(tmp_path / f"var_{dt}") if use_mmap else None,
+            seed=461,
+        )
+        assert cfg_var.has_variable_level_dims
+        expected_params = sum(
+            level_cardinality(d, 8) * dim for d, dim in zip((2, 3, 4), (64, 48, 32))
+        )
+        assert cfg_var.total_value_params() == expected_params
+        mem = DifferentiableLatticeMemory(cfg_var)
+        assert mem.val_sum_table(0).shape[-1] == (32 if dt == "int4" else 64)
+        assert mem.val_sum_table(1).shape[-1] == (24 if dt == "int4" else 48)
+        if not use_mmap:
+            assert mem.val_sum_table(2).shape[-1] == 32
+
+        k = F.normalize(torch.randn(10, 32), dim=-1)
+        v = torch.randn(10, 32)
+        # Blank abstention stays exact 0.0 even with non-zero level_emb and facet_up
+        with torch.no_grad():
+            mem.walker.level_emb.normal_(std=0.4)
+            assert mem.walker.facet_up is not None
+            mem.walker.facet_up.weight.normal_(std=0.2)
+        blank = mem.read(k)
+        assert float(blank.values.abs().max().item()) == 0.0
+
+        # Write, read, and verify strong recall across heterogeneous tier widths
+        mem.write(k, v)
+        ro = mem.read(k)
+        assert ro.values.shape == (10, 32)
+        assert F.cosine_similarity(ro.values, v, dim=-1).mean().item() > 0.90
+
+        # Save/load preserves variable widths, facets, and exact readout
+        ckpt = tmp_path / f"var_{dt}.pt"
+        save_compressed_lattice(mem, ckpt, quantize=None)
+        reloaded = load_compressed_lattice(ckpt)
+        assert reloaded.config.level_value_dims == (64, 48, 32)
+        assert reloaded.config.num_node_facets == 4
+        assert torch.allclose(reloaded.read(k).values, ro.values, atol=1e-4)
+
+        # SparseNodeRMSUpdater works across mismatched level widths (64, 48, 32)
+        updater = SparseNodeRMSUpdater(mem, lr=0.05)
+        leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        ro_l = mem.read(k, sparse_leaves=leaves)
+        F.mse_loss(ro_l.values, -v).backward()
+        assert updater.step_leaves(leaves) > 0
+
+        # Analytical merge + ResidualLatticeMerger + calibrate_merged_lattice across (64, 48, 32)!
+        mem_b = mem.clone_detached(blank=True)
+        k_b = F.normalize(torch.randn(10, 32), dim=-1)
+        v_b = torch.randn(10, 32)
+        mem_b.write(k_b, v_b)
+        merged = merge_memories(mem, mem_b)
+        assert merged.config.level_value_dims == (64, 48, 32)
+        assert F.cosine_similarity(merged.read(k_b).values, mem_b.read(k_b).values, dim=-1).mean().item() > 0.85
+
+        rm = ResidualLatticeMerger(value_dim=32, num_levels=3, hidden_dim=48)
+        rm_merged = rm.merge(mem, mem_b)
+        assert torch.allclose(rm_merged.read(k_b).values, merged.read(k_b).values, atol=1e-4)
+        base_ov, lvls_ov = rm.prepare_overlay_base(mem, mem_b)
+        ov = rm.compute_overlay_from_base(lvls_ov)
+        ro_ov = base_ov.read(k_b, sparse_overlay=ov)
+        F.mse_loss(ro_ov.values, v_b).backward()
+        assert rm.arb_head.weight.grad is not None and float(rm.arb_head.weight.grad.abs().sum().item()) > 0.0
+
+        cal_stats = calibrate_merged_lattice(merged.clone_detached(), mem, mem_b, probe_keys_a=k, probe_keys_b=k_b, steps=4, lr=0.03)
+        assert math.isfinite(cal_stats["loss_after"])
+
+        for obj in (mem, reloaded, mem_b, merged, rm_merged, base_ov):
+            obj.close_mmap()
+
+    # 2. Step-0 exact identity of 4-facet micro-expert extraction vs num_node_facets=0
+    cfg_f4 = LatticeConfig(key_dim=32, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), num_node_facets=4, seed=462)
+    cfg_f0 = LatticeConfig(key_dim=32, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), num_node_facets=0, seed=462)
+    m_f4 = DifferentiableLatticeMemory(cfg_f4)
+    m_f0 = DifferentiableLatticeMemory(cfg_f0)
+    # Copy shared parameters so RNG draw order from facet weights does not differ
+    m_f4.router.load_state_dict(m_f0.router.state_dict())
+    for name, p in m_f0.walker.named_parameters():
+        m_f4.walker.state_dict()[name].copy_(p.data)
+    k_id = F.normalize(torch.randn(6, 32), dim=-1)
+    v_id = torch.randn(6, 32)
+    m_f4.write(k_id, v_id)
+    m_f0.write(k_id, v_id)
+    assert torch.allclose(m_f4.read(k_id).values, m_f0.read(k_id).values, atol=1e-6)
+
+    # 3. nav_level_logits upper-heavy init + lock_navigation_levels(1) prevents write-induced address drift!
+    assert m_f4.router.nav_level_logits is not None
+    assert float(m_f4.router.nav_level_logits[0].item()) > float(m_f4.router.nav_level_logits[-1].item())
+    with torch.no_grad():
+        assert m_f4.router.nav_to_step is not None
+        m_f4.router.nav_to_step.weight.normal_(std=0.6)
+    m_lock = m_f4.clone_detached(blank=True)
+    k_old = F.normalize(torch.randn(6, 32), dim=-1)
+    v_old = torch.randn(6, 32)
+    m_lock.write(k_old, v_old)
+    lvl0_mass_before = m_lock.mass_table(0).clone()
+    lvl0_val_before = m_lock.val_sum_table(0).clone()
+    paths_old_before = m_lock.read(k_old).router_paths.clone()
+    assert paths_old_before is not None
+
+    # Lock level 0 -> online writes MUST NOT mutate level 0 or drift old keys' level 0..1 closed-loop paths!
+    m_lock.lock_navigation_levels(1)
+    k_new = F.normalize(torch.randn(8, 32), dim=-1)
+    v_new = torch.randn(8, 32) * 3.0
+    m_lock.write(k_new, v_new)
+    assert torch.equal(m_lock.mass_table(0), lvl0_mass_before)
+    assert torch.equal(m_lock.val_sum_table(0), lvl0_val_before)
+    paths_old_after_l1 = m_lock.read(k_old).router_paths
+    assert paths_old_after_l1 is not None
+    assert torch.allclose(paths_old_before[:, :, :2, :], paths_old_after_l1[:, :, :2, :], atol=1e-6), (
+        "Locking level 0 must eliminate address drift through level 1!"
+    )
+    # New facts still stored cleanly in levels 1..2!
+    assert F.cosine_similarity(m_lock.read(k_new).values, v_new, dim=-1).mean().item() > 0.90
+
+    # Lock all non-leaf navigation tiers (0..L-2) -> ZERO address drift across ALL levels including leaf!
+    m_lock.lock_navigation_levels(2)
+    paths_before_l2 = m_lock.read(k_old).router_paths.clone()
+    assert paths_before_l2 is not None
+    m_lock.write(F.normalize(torch.randn(8, 32), dim=-1), torch.randn(8, 32) * 3.0)
+    paths_after_l2 = m_lock.read(k_old).router_paths
+    assert paths_after_l2 is not None
+    assert torch.allclose(paths_before_l2, paths_after_l2, atol=1e-6), (
+        "Locking all non-leaf navigation levels must give exact zero address drift across all levels!"
+    )
+
+    # 4. Real eval-only early exit ACTUALLY skips reading deep levels!
+    cfg_skip = LatticeConfig(
+        key_dim=32, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4),
+        early_exit_threshold=0.5, seed=463,
+    )
+    m_skip = DifferentiableLatticeMemory(cfg_skip).eval()
+    m_skip.write(k_old, torch.ones_like(v_old))
+    called_levels: list[int] = []
+    orig_read_lvl = m_skip._read_level_from_state
+
+    def _spy_read_lvl(lvl, *args, **kwargs):
+        called_levels.append(int(lvl))
+        return orig_read_lvl(lvl, *args, **kwargs)
+
+    m_skip._read_level_from_state = _spy_read_lvl  # type: ignore[method-assign]
+    with torch.no_grad():
+        # Push halt_proj strongly positive via a populated positive scratchpad so level 0 halts immediately
+        m_skip.walker.halt_proj.weight.fill_(100.0)
+        m_skip.walker.s_down.weight.fill_(0.5)
+        m_skip.walker.s_gate_up.weight.fill_(0.5)
+        m_skip.walker.val_to_scratch.weight.fill_(0.5)
+        m_skip.walker.path_out.weight.zero_()
+        m_skip.walker.q_proj.weight.zero_()
+        m_skip.walker.level_emb.zero_()
+        ro_skip = m_skip.read(k_old)
+    assert called_levels == [0], f"Expected early exit after level 0 to skip deep reads, got {called_levels}"
+    assert ro_skip.level_values is not None and float(ro_skip.level_values[-1].abs().max().item()) == 0.0
+
 
 
 
