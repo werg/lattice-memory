@@ -295,6 +295,185 @@ def test_end_to_end_cli_showcase_and_text_shard_mode(tmp_path: Path) -> None:
         "science", "api", "multihop", "procedural"
     }
     assert report["meta"]["preset"] == "micro"
+    assert Path(out_json).exists()
+
+
+def test_pascal_delta_kuhn_rank_exact_parity_and_boundaries() -> None:
+    from lattice_memory import DifferentiableLatticeMemory, combinatorial_rank, kuhn_barycentric_triangulate
+
+    for k_dim in (1, 4, 8, 16):
+        cfg = LatticeConfig(
+            key_dim=16,
+            value_dim=16,
+            simplex_dim=k_dim,
+            num_paths=4,
+            dyadic_depths=(2, 3, 4),
+            router_hidden_dim=32,
+            dtype="float32",
+            seed=7,
+        )
+        mem = DifferentiableLatticeMemory(cfg)
+        torch.manual_seed(k_dim)
+        # Mix random interior points + degenerate boundary corners (where y_floor == d hits clamping!)
+        p_rand = torch.softmax(torch.randn(16, 4, 3, k_dim), dim=-1)
+        p_corner = torch.zeros_like(p_rand)
+        p_corner[..., 0] = 1.0
+        p_all = torch.cat([p_rand, p_corner], dim=0)
+        sidx, bw = mem._batched_kuhn_and_rank(p_all)
+        for lvl, d in enumerate(mem.depths):
+            rv, rw = kuhn_barycentric_triangulate(p_all[:, :, lvl, :], d)
+            ri = combinatorial_rank(rv, d, mem._binom)
+            assert torch.equal(sidx[:, :, lvl, :], ri), f"Rank mismatch k={k_dim}, d={d}"
+            assert torch.allclose(bw[:, :, lvl, :], rw, atol=1e-6), f"Weight mismatch k={k_dim}, d={d}"
+
+
+def test_per_token_kv_writer_multislot_and_3stage_reads() -> None:
+    from bench.agent_v2 import per_token_key_align_loss
+    from bench.hindsight import encode_corpus_docs
+
+    bench, lm_cfg, lat_cfg = _tiny_bench_and_cfg()
+    # 10-layer backbone to exercise 3-stage iterative KB reads (hop1 -> hop2 -> hop3!)
+    lm_10 = NanoLMConfig(
+        vocab_size=bench.vocab_size,
+        max_seq_len=96,
+        n_layer=10,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=64,
+        mlp_hidden=256,
+        window_pattern="SSSL",
+        sliding_window=16,
+    )
+    model = NanoLatticeModel(
+        lm_10,
+        lattice_config=lat_cfg,
+        num_queries=4,
+        num_read_stages=3,
+        writer_mode="per_token",
+        kv_salience_top_k=0,
+        kv_slots_per_entry=2,
+        value_bottleneck_dim=32,
+        init_gate=0.1,
+    )
+    assert model.num_read_stages == 3
+    assert len(model.stage_after_layers) == 2
+
+    docs = [f.source_document() for f in bench.train_facts[:6]]
+    d_ids, d_cue, d_end = encode_corpus_docs(docs, bench.tokenizer)
+    q_inp, q_tgt = bench.encode_queries(bench.train_facts[:6], style="exact")
+
+    # Exact 0 -> 0 blank-KB abstention preserved with per_token writer + 3-stage reads!
+    model.eval()
+    with torch.no_grad():
+        assert torch.equal(model(q_inp, blank_kb=True).logits, model.backbone(q_inp))
+
+    # 2-pass per-token ingestion populates multiple KV entries per document
+    n_entries = model.ingest_per_token_documents(d_ids, d_cue, d_end, pad_id=bench.tokenizer.pad_id, clear_first=True)
+    assert n_entries > len(docs) * 2
+
+    # Salience top-K bounding works cleanly
+    wk_k, wv_k, wm_k, _, _ = model.encode_per_token_kv(d_ids, d_cue, d_end, pad_id=bench.tokenizer.pad_id, salience_top_k=3)
+    assert wk_k.shape[1] == 3 * 2  # top_k=3 x kv_slots_per_entry=2
+
+    # Full differentiable training step with SparseLatticeOverlay + per-token recon + per-token key alignment
+    model.train()
+    wk, wv, wm, wtgt, _ = model.encode_per_token_kv(d_ids, d_cue, d_end, pad_id=bench.tokenizer.pad_id)
+    ov = model.memory.write_sparse_overlay(wk[wm], wv[wm], differentiable=True)
+    out = model(q_inp, q_tgt, sparse_overlay=ov)
+    assert out.loss is not None
+    assert "multi_q_stage2" in out.extras and "multi_q_stage3" in out.extras
+    l_recon = model.per_token_val_recon_loss(wv, wtgt, wm)
+    l_align = per_token_key_align_loss(out.extras["multi_q"], q_tgt, wk, wm)
+    total = out.loss + 0.2 * l_recon + 0.2 * l_align
+    assert torch.isfinite(total)
+    total.backward()
+    assert model.per_token_writer is not None
+    assert model.per_token_writer.v_bot.weight.grad is not None
+    assert float(model.per_token_writer.v_bot.weight.grad.abs().sum().item()) > 0.0
+    assert model.per_token_writer.salience_head.weight.grad is not None
+
+    # Verify true Chunky-style reverse-causal suffix hindsight invariant:
+    # mutating prefix chunk 0 MUST have exact 0.0 effect on chunk 1; mutating suffix chunk 2 MUST affect chunk 1!
+    with torch.no_grad():
+        torch.nn.init.normal_(model.per_token_writer.suffix_o.weight, std=0.1)
+    model.eval()
+    seq_3 = torch.randint(1, bench.vocab_size, (3, 12))
+    seq_pref_mut = seq_3.clone()
+    seq_pref_mut[0] = torch.randint(1, bench.vocab_size, (12,))
+    seq_suff_mut = seq_3.clone()
+    seq_suff_mut[2] = torch.randint(1, bench.vocab_size, (12,))
+    with torch.no_grad():
+        _, v_base, _, _, _ = model.encode_per_token_kv(seq_3, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+        _, v_pref, _, _, _ = model.encode_per_token_kv(seq_pref_mut, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+        _, v_suff, _, _, _ = model.encode_per_token_kv(seq_suff_mut, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+        _, v_nosuf, _, _, _ = model.encode_per_token_kv(seq_suff_mut, pad_id=0, num_chunks_per_seq=3, use_suffix=False)
+        _, v_nosuf_base, _, _, _ = model.encode_per_token_kv(seq_3, pad_id=0, num_chunks_per_seq=3, use_suffix=False)
+    assert torch.allclose(v_base[1], v_pref[1], atol=0.0, rtol=0.0), "Prefix chunk leaked into reverse-causal hindsight!"
+    assert not torch.allclose(v_base[1], v_suff[1], atol=1e-5), "Suffix chunk did not influence reverse-causal hindsight!"
+    assert torch.allclose(v_nosuf_base[1], v_nosuf[1], atol=0.0, rtol=0.0), "use_suffix=False leaked suffix chunk!"
+
+
+def test_agent_v2_live_sqlite_python_disjoint_3hop_and_tool_runtime(tmp_path: Path) -> None:
+    from bench.agent_v2 import AgentV2Benchmark, run_agent_v2, build_arg_parser as v2_parser, verify_agent_v2_prediction
+    from bench.text_shards import RealTextShardBenchmark
+
+    bench = AgentV2Benchmark(n_train_tasks=40, n_eval_tasks=20, n_transfer_tasks=20, seed=7)
+    try:
+        # 1. Lossless operator tokenization round-trip across ALL splits (incl. >=, ., (), /, =)
+        for split in (bench.train_tasks, bench.eval_tasks, bench.transfer_tasks):
+            for t in split:
+                enc = bench.tokenizer.encode(t.target_solution, add_bos=False, add_eos=False)
+                assert bench.tokenizer.unk_id not in enc
+                assert bench.tokenizer.decode(enc) == " ".join(t.target_solution.split())
+                ok, reason = verify_agent_v2_prediction(t, t.target_solution, sqlite_world=bench.sqlite_world)
+                assert ok, f"Gold solution failed verifier for {t.task_id}: {reason}"
+
+        # 2. Negative checks: wrong SQLite query & syntax error & wrong tool arg MUST fail
+        sql_t = next(t for t in bench.train_tasks if t.family == "sql_sqlite")
+        assert not verify_agent_v2_prediction(sql_t, "SELECT * FROM nonexistent", sqlite_world=bench.sqlite_world)[0]
+        tool_t = next(t for t in bench.train_tasks if t.family == "tool_exec")
+        assert not verify_agent_v2_prediction(tool_t, tool_t.target_solution.replace("retry =", "retry = 99 bad"), sqlite_world=bench.sqlite_world)[0]
+
+        # 3. Strict 100% disjoint bridge entities between train and transfer 3-hop tasks!
+        tr_hops = {t.source_docs[1].split("team : ")[1].split(" |")[0] for t in bench.train_tasks if t.family == "multihop_unseen"}
+        xf_hops = {t.source_docs[1].split("team : ")[1].split(" |")[0] for t in bench.transfer_tasks if t.family == "multihop_unseen"}
+        assert tr_hops.isdisjoint(xf_hops), "Transfer 3-hop leaked bridge entities from train!"
+
+        # 4. End-to-end smoke comparing nokb, doc_pooled, and per_token arms
+        out_json = tmp_path / "agent_v2_smoke.json"
+        rep = run_agent_v2(
+            v2_parser().parse_args(
+                [
+                    "--preset", "micro",
+                    "--device", "cpu",
+                    "--arms", "nokb,doc_pooled,per_token",
+                    "--steps", "2",
+                    "--seesaw-steps", "1",
+                    "--batch-size", "4",
+                    "--mem-depths", "2,3",
+                    "--value-dim", "32",
+                    "--n-train-tasks", "16",
+                    "--n-eval-tasks", "8",
+                    "--n-transfer-tasks", "8",
+                    "--out-json", str(out_json),
+                ]
+            )
+        )
+        assert out_json.exists()
+        assert set(rep["arms"].keys()) == {"nokb", "doc_pooled", "per_token"}
+        assert rep["arms"]["per_token"]["train"]["kb_entries_written"] > rep["arms"]["doc_pooled"]["train"]["kb_entries_written"]
+    finally:
+        bench.close()
+
+    # 5. RealTextShardBenchmark.corpus_echo_mask marks rare tokens appearing in ingested corpus
+    c_path = tmp_path / "echo.txt"
+    c_path.write_text(("common word text alpha beta. " * 40) + "RareXylon99 appears once here. ")
+    sh = RealTextShardBenchmark(c_path, seq_len=16, tokenizer="bytes", max_tokens=2048)
+    tgt_t = sh.val_tokens[:16].unsqueeze(0)
+    mask_hit = sh.corpus_echo_mask(tgt_t, tgt_t)
+    mask_empty = sh.corpus_echo_mask(tgt_t, torch.empty((0, 16), dtype=torch.long))
+    assert not bool(mask_empty.any().item())
+    assert mask_hit.shape == tgt_t.shape
 
     # 2. Task Suite B real-text shard mode smoke (with tiktoken BPE + persistent rolling corpus KB + rare-entity recall)
     txt_file = tmp_path / "sample_corpus.txt"
@@ -518,5 +697,27 @@ def test_two_stage_iterative_kb_reads_hindsight_opsd_and_capability_frontier(tmp
     assert len(f_rep["trajectory"]) == 1
     row = f_rep["trajectory"][0]
     assert "nokb_eval" in row and "lattice_eval" in row and "oracle_ceiling_eval" in row and "lattice_transfer" in row
-    assert row["lattice_round"]["hindsight_notes_added"] >= 0
+    assert "suffix_hindsight_steps" in row["lattice_round"]
     assert row["lattice_round"]["seesaw_touched_nodes"] > 0
+
+    # 4. Verify run_suffix_hindsight_lm_step (strictly reverse-causal suffix -> direct KV attention,
+    # bypassing the lattice router for crisp keyspace gradients, with optional cross-doc background)
+    from bench.hindsight import run_suffix_hindsight_lm_step
+
+    pt_m = NanoLatticeModel(
+        lm_cfg,
+        lattice_config=lat_cfg,
+        num_queries=4,
+        writer_mode="per_token",
+        kv_salience_top_k=4,
+        init_gate=0.1,
+    )
+    chunks = torch.randint(1, bench.vocab_size, (2, 3, 12))
+    bg = torch.randint(1, bench.vocab_size, (2, 12))
+    loss_h, st_h = run_suffix_hindsight_lm_step(pt_m, chunks, bg_chunks=bg)
+    assert torch.isfinite(loss_h) and st_h["hindsight_active"] == 1.0 and st_h["direct_kv"] == 1.0
+    loss_h.backward()
+    assert pt_m.per_token_writer is not None
+    assert pt_m.per_token_writer.suffix_o.weight.grad is not None
+    assert float(pt_m.per_token_writer.suffix_o.weight.grad.abs().sum().item()) > 0.0
+    assert float(pt_m.mq_projector.proj.weight.grad.abs().sum().item()) > 0.0

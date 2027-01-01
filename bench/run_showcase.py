@@ -43,7 +43,7 @@ from bench.nano_lm import (
     build_muon_adamw,
     trapezoidal_lr_scale,
 )
-from bench.tasks import FactItem, MultiDomainBenchmark, TextShardBenchmark
+from bench.tasks import FactItem, MultiDomainBenchmark
 from bench.text_shards import HF_DATASET_PRESETS, RealTextShardBenchmark, fetch_hf_text_shard
 from lattice_memory import (
     LatticeConfig,
@@ -961,6 +961,9 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
     key_dim = args.key_dim if args.key_dim is not None else min(256, lm_cfg.n_embd)
     router_hidden = args.router_hidden_dim if args.router_hidden_dim is not None else min(2048, max(512, lm_cfg.n_embd * 2))
 
+    writer_mode = str(getattr(args, "writer_mode", "doc_pooled"))
+    kv_top_k = int(getattr(args, "kv_salience_top_k", 16))
+    kv_slots = int(getattr(args, "kv_slots_per_entry", 1))
     models: dict[str, BaseBenchModel] = {
         "NoKB": NoKBModel(lm_cfg),
         "Engram": EngramBaseline(lm_cfg, table_size=8192, num_heads=4, ngram_dim=32),
@@ -984,6 +987,9 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
             ),
             num_queries=args.num_queries,
             hyper_lora_rank=args.hyper_lora_rank,
+            writer_mode=writer_mode,
+            kv_salience_top_k=kv_top_k,
+            kv_slots_per_entry=kv_slots,
             seed=args.seed,
         ),
     }
@@ -992,10 +998,12 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
 
     amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     corpus_n = max(0, int(args.corpus_chunks))
+    v_corpus_ref = shard.build_corpus_chunks("val", max(64, corpus_n), device=device)
     results: dict[str, Any] = {}
     for name, m in models.items():
         print(
-            f"[text-bench] Training {name} ({_fmt_params(m.active_param_count())} active / "
+            f"[text-bench] Training {name} (writer={writer_mode if isinstance(m, NanoLatticeModel) else 'n/a'}, "
+            f"{_fmt_params(m.active_param_count())} active / "
             f"{_fmt_params(m.stored_memory_param_count())} mem | vocab={shard.vocab_size}, tok={shard.tokenizer_name}) ...",
             flush=True,
         )
@@ -1003,12 +1011,16 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
         m.to(device)
         m.train()
         opt = build_muon_adamw(m, muon_lr=args.muon_lr, adamw_lr=args.lr)
+        is_pt = isinstance(m, NanoLatticeModel) and m.writer_mode == "per_token"
         large_scale_mode = isinstance(m, NanoLatticeModel) and (
             m.memory.config.total_value_params() > 64_000_000 or bool(m.memory._mmap_tables)
         )
         if isinstance(m, NanoLatticeModel) and (large_scale_mode or corpus_n > 0):
             c_chunks = shard.build_corpus_chunks("train", max(64, corpus_n), device=device)
-            m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
+            if is_pt:
+                m.ingest_per_token_documents(c_chunks, pad_id=-1, clear_first=True)
+            else:
+                m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
         t0 = time.perf_counter()
         for step in range(args.steps):
             lr_s = trapezoidal_lr_scale(step, args.steps)
@@ -1021,31 +1033,47 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
                 and step % args.rebuild_every == 0
             ):
                 c_chunks = shard.build_corpus_chunks("train", max(64, corpus_n), device=device)
-                m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
+                if is_pt:
+                    m.ingest_per_token_documents(c_chunks, pad_id=-1, clear_first=True)
+                else:
+                    m.ingest_documents(c_chunks, pad_id=-1, clear_first=True)
 
-            prev_c, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
             opt.zero_grad()
             with _autocast_ctx(device, amp_dt):
                 if isinstance(m, NanoLatticeModel):
-                    h_prev = m.backbone.encode_hidden(prev_c)
-                    mid_i = prev_c.shape[1] // 2
-                    wk, wv = m.source_writer(
-                        h_prev[:, :mid_i].mean(dim=1),
-                        h_prev[:, mid_i:].mean(dim=1),
-                        mq_projector=m.mq_projector,
-                    )
-                    if large_scale_mode or corpus_n > 0:
-                        # O(U) differentiable SparseLatticeOverlay merged live on top of persistent corpus KB!
-                        ov = m.memory.write_sparse_overlay(wk, wv, differentiable=True)
-                        out = m(inp, tgt, kb_dropout=0.1, sparse_overlay=ov)
-                    else:
-                        ep_st = m.memory.write_functional(
-                            wk, wv, state=m.memory.blank_state(device=device, dtype=torch.float32), differentiable=True
+                    if is_pt:
+                        from bench.hindsight import run_suffix_hindsight_lm_step
+
+                        # Strictly reverse-causal suffix hindsight with direct KV attention +
+                        # unrelated cross-chunk background (NEVER writing prefixes into the KB!).
+                        h_chunks = max(2, int(getattr(args, "hindsight_chunks", 4)))
+                        mc_batch = shard.sample_multichunk_batch(
+                            "train", max(2, args.batch_size // h_chunks), h_chunks, rng, device=device
                         )
-                        out = m(inp, tgt, kb_dropout=0.1, kb_state=ep_st)
-                    assert out.loss is not None
-                    loss = out.loss + 0.05 * out.aux_loss
+                        bg_batch = shard.sample_multichunk_batch("train", 2, 2, rng, device=device)[:, -1, :]
+                        loss, _ = run_suffix_hindsight_lm_step(
+                            m,
+                            mc_batch,
+                            kb_dropout=0.1,
+                            bg_chunks=bg_batch,
+                        )
+                    else:
+                        # Doc-pooled mode: split contiguous chunk into (prefix, suffix) — encode
+                        # strictly the SUFFIX into direct KV attention to edit/predict the PREFIX!
+                        mc_batch = shard.sample_multichunk_batch("train", args.batch_size, 2, rng, device=device)
+                        pref_c, suff_c = mc_batch[:, 0, :], mc_batch[:, 1, :]
+                        h_suf = m.backbone.encode_hidden(suff_c)
+                        mid_i = suff_c.shape[1] // 2
+                        wk, wv = m.source_writer(
+                            h_suf[:, :mid_i].mean(dim=1),
+                            h_suf[:, mid_i:].mean(dim=1),
+                            mq_projector=m.mq_projector,
+                        )
+                        out = m(pref_c[:, :-1], pref_c[:, 1:], kb_dropout=0.1, direct_kv=(wk, wv))
+                        assert out.loss is not None
+                        loss = out.loss + 0.05 * out.aux_loss
                 else:
+                    _, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
                     out = m(inp, tgt)
                     assert out.loss is not None
                     loss = out.loss
@@ -1059,24 +1087,33 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
         val_rng = random.Random(args.seed + 999)
         if isinstance(m, NanoLatticeModel) and (large_scale_mode or corpus_n > 0):
             # Ingest persistent held-out rolling corpus chunks (strictly causal prefix of val stream!)
-            v_chunks = shard.build_corpus_chunks("val", max(64, corpus_n), device=device)
-            m.ingest_documents(v_chunks, pad_id=-1, clear_first=True)
+            if is_pt:
+                m.ingest_per_token_documents(v_corpus_ref, pad_id=-1, clear_first=True)
+            else:
+                m.ingest_documents(v_corpus_ref, pad_id=-1, clear_first=True)
         total_loss_sum = 0.0
         total_toks = 0
         rare_loss_sum = 0.0
         rare_toks = 0
+        echo_loss_sum = 0.0
+        echo_toks = 0
         with torch.no_grad():
             for _ in range(16):
                 prev_c, inp, tgt = shard.sample_batch("val", args.batch_size, val_rng, device=device)
                 with _autocast_ctx(device, amp_dt):
                     if isinstance(m, NanoLatticeModel):
-                        h_prev = m.backbone.encode_hidden(prev_c)
-                        mid_i = prev_c.shape[1] // 2
-                        wk, wv = m.source_writer(
-                            h_prev[:, :mid_i].mean(dim=1),
-                            h_prev[:, mid_i:].mean(dim=1),
-                            mq_projector=m.mq_projector,
-                        )
+                        if is_pt:
+                            wk_p, wv_p, wm_p, _, _ = m.encode_per_token_kv(prev_c, pad_id=-1)
+                            wk = wk_p[wm_p]
+                            wv = wv_p[wm_p]
+                        else:
+                            h_prev = m.backbone.encode_hidden(prev_c)
+                            mid_i = prev_c.shape[1] // 2
+                            wk, wv = m.source_writer(
+                                h_prev[:, :mid_i].mean(dim=1),
+                                h_prev[:, mid_i:].mean(dim=1),
+                                mq_projector=m.mq_projector,
+                            )
                         if large_scale_mode or corpus_n > 0:
                             ov = m.memory.write_sparse_overlay(wk, wv, differentiable=False)
                             out = m(inp, tgt, sparse_overlay=ov)
@@ -1097,17 +1134,26 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
                 if bool(r_mask.any().item()):
                     rare_loss_sum += float(per_tok[r_mask].sum().item())
                     rare_toks += int(r_mask.sum().item())
+                e_mask = shard.corpus_echo_mask(tgt, v_corpus_ref)
+                if bool(e_mask.any().item()):
+                    echo_loss_sum += float(per_tok[e_mask].sum().item())
+                    echo_toks += int(e_mask.sum().item())
         val_nll = total_loss_sum / max(total_toks, 1)
         rare_nll = rare_loss_sum / max(rare_toks, 1) if rare_toks > 0 else val_nll
+        echo_nll = echo_loss_sum / max(echo_toks, 1) if echo_toks > 0 else val_nll
         results[name] = {
             "active_params": m.active_param_count(),
             "stored_memory_params": m.stored_memory_param_count(),
+            "writer_mode": writer_mode if isinstance(m, NanoLatticeModel) else "n/a",
             "val_nll": round(val_nll, 4),
             "val_ppl": round(math.exp(min(val_nll, 20.0)), 2),
             "val_bpb": round(shard.nll_to_bpb(val_nll), 4),
             "rare_entity_nll": round(rare_nll, 4),
             "rare_entity_ppl": round(math.exp(min(rare_nll, 20.0)), 2),
             "rare_tokens_eval": rare_toks,
+            "corpus_echo_nll": round(echo_nll, 4),
+            "corpus_echo_ppl": round(math.exp(min(echo_nll, 20.0)), 2),
+            "corpus_echo_tokens": echo_toks,
             "step_ms": round(step_ms, 2),
         }
     return {
@@ -1469,6 +1515,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-tokens", type=int, default=400_000, help="Max tokens to load in --text-file/--hf-dataset mode")
     ap.add_argument("--compact-vocab", action="store_true", help="Remap shard active tokens into a compact vocab for tiny-model experiments")
     ap.add_argument("--corpus-chunks", type=int, default=0, help="Number of persistent multi-thousand rolling corpus chunks to ingest into the lattice in text mode")
+    ap.add_argument("--writer-mode", choices=("doc_pooled", "per_token"), default="doc_pooled", help="KB writer granularity: doc_pooled (legacy) or per_token (Chunky-style salient per-token KV)")
+    ap.add_argument("--kv-salience-top-k", type=int, default=16, help="Max salient KV entries retained per text chunk in per_token writer mode")
+    ap.add_argument("--kv-slots-per-entry", type=int, default=1, help="Multi-token lookahead slots emitted per salient entry in per_token mode")
+    ap.add_argument("--hindsight-chunks", type=int, default=0, help="Enable Chunky M4b reverse-causal suffix hindsight warmup over C contiguous chunks (0=off, e.g. 4)")
+    ap.add_argument("--suffix-hindsight-prob", type=float, default=0.7, help="Initial reverse-causal suffix hindsight probability (annealed to 0 strictly causal)")
     ap.add_argument("--skip-baselines", action="store_true", help="Skip NoKB/Engram/ProductKey for fast NanoLattice iteration")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-json", default=None, help="Optional path to write machine-readable JSON results")
