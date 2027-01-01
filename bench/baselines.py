@@ -68,6 +68,13 @@ def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
     return (xf / scale).to(x.dtype)
 
 
+def _autocast_mm_dtype(ref: torch.Tensor, fallback: torch.dtype) -> torch.dtype:
+    """Avoid redundant bf16->fp32->bf16 copies of giant ``(B, T, S, value_dim)`` slot tensors."""
+    if ref.device.type == "cuda" and torch.is_autocast_enabled():
+        return torch.get_autocast_dtype("cuda")
+    return fallback
+
+
 def _slice_slot_prior(prior: torch.Tensor, k_slots: int) -> torch.Tensor:
     max_s = int(prior.shape[-1])
     if k_slots <= max_s:
@@ -155,6 +162,154 @@ class BaseBenchModel(nn.Module):
         super().__init__()
         self.lm_config = lm_config
         self.backbone = NanoTransformer(lm_config)
+        # Shared masked-slot embedding for unified parallel bidirectional chunk drafting & refinement
+        self.chunk_mask_embed = nn.Parameter(torch.zeros(1, 1, lm_config.n_embd))
+        nn.init.normal_(self.chunk_mask_embed, std=0.02)
+
+    def _build_prefix_bidir_embeds(
+        self,
+        prompt_ids: torch.Tensor,
+        draft_ids: torch.Tensor,
+        draft_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build ``(full_ids, inputs_embeds)`` for hybrid causal-prefix + bidir simultaneous draft."""
+        p_emb = self.backbone.wte(prompt_ids)
+        d_emb = self.backbone.wte(draft_ids)
+        m_emb = self.chunk_mask_embed.to(device=d_emb.device, dtype=d_emb.dtype).expand_as(d_emb)
+        d_emb_m = torch.where(draft_mask.unsqueeze(-1), m_emb, d_emb)
+        # Zero out token IDs at masked slots so alternating value_embeds cannot leak gold tokens!
+        d_ids_safe = draft_ids.masked_fill(draft_mask, 0)
+        full_ids = torch.cat((prompt_ids, d_ids_safe), dim=1)
+        full_emb = torch.cat((p_emb, d_emb_m), dim=1)
+        return full_ids, full_emb
+
+    def forward_prefix_bidir(
+        self,
+        input_ids: torch.Tensor,
+        prefix_len: int,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        kb_dropout: float = 0.0,
+        blank_kb: bool = False,
+        sparse_overlay: SparseLatticeOverlay | None = None,
+        direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        disabled_channels: Sequence[str] | None = None,
+    ) -> ModelOutput:
+        logits = self.backbone(
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            attn_mode="prefix_bidir",
+            prefix_len=int(prefix_len),
+        )
+        return ModelOutput(logits=logits, loss=None, aux_loss=logits.new_zeros(()))
+
+    def chunk_draft_loss(
+        self,
+        prompt_ids: torch.Tensor,
+        target_ids: torch.Tensor,
+        *,
+        mask_prob_range: tuple[float, float] = (0.30, 1.0),
+        ignore_index: int = -100,
+        kb_dropout: float = 0.0,
+        blank_kb: bool = False,
+        sparse_overlay: SparseLatticeOverlay | None = None,
+        direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> ModelOutput:
+        """Train simultaneous parallel chunk drafting + iterative refinement in ONE shared backbone pass."""
+        bsz, d_len = target_ids.shape
+        dev = target_ids.device
+        p_len = int(prompt_ids.shape[1])
+        valid = target_ids != ignore_index
+        lo, hi = float(mask_prob_range[0]), float(mask_prob_range[1])
+        probs = torch.empty((bsz, 1), device=dev).uniform_(lo, hi)
+        rand_m = (torch.rand((bsz, d_len), device=dev) < probs) & valid
+        # Guarantee at least 1 masked token per row that has valid target tokens (prevents NaN CE!)
+        need_one = valid.any(dim=-1) & (~rand_m.any(dim=-1))
+        if bool(need_one.any().item()):
+            first_v = valid.float().argmax(dim=-1)
+            for b in torch.nonzero(need_one, as_tuple=False).squeeze(-1).tolist():
+                rand_m[b, int(first_v[b].item())] = True
+        safe_tgt = target_ids.masked_fill(~valid, 0)
+        full_ids, full_emb = self._build_prefix_bidir_embeds(prompt_ids, safe_tgt, rand_m)
+        out = self.forward_prefix_bidir(
+            full_ids,
+            p_len,
+            inputs_embeds=full_emb,
+            kb_dropout=kb_dropout,
+            blank_kb=blank_kb,
+            sparse_overlay=sparse_overlay,
+            direct_kv=direct_kv,
+            exact_kv=exact_kv,
+        )
+        d_logits = out.logits[:, p_len:, :]
+        ce_tgt = target_ids.masked_fill(~rand_m, -100)
+        loss = (
+            F.cross_entropy(d_logits.reshape(-1, d_logits.shape[-1]), ce_tgt.reshape(-1), ignore_index=-100)
+            if bool(rand_m.any().item())
+            else d_logits.new_zeros(())
+        )
+        return ModelOutput(logits=d_logits, loss=loss, aux_loss=out.aux_loss, confidence=out.confidence, extras=out.extras)
+
+    @torch.no_grad()
+    def chunk_draft_generate(
+        self,
+        prompt_ids: torch.Tensor,
+        draft_len: int,
+        *,
+        refine_steps: int = 1,
+        eos_id: int | None = None,
+        blank_kb: bool = False,
+        disabled_channels: Sequence[str] | None = None,
+    ) -> torch.Tensor:
+        """Simultaneous parallel chunk draft generation with optional confidence-scheduled refinement.
+
+        - ``refine_steps=1``: generates ALL ``draft_len`` tokens simultaneously in **1 forward pass**!
+        - ``refine_steps=R > 1``: iteratively locks in top-confidence tokens and refines the rest
+          bidirectionally so identifiers, SQL clauses, and tool args mutually condition each other!
+        """
+        bsz = prompt_ids.shape[0]
+        d_len = max(1, int(draft_len))
+        p_len = int(prompt_ids.shape[1])
+        dev = prompt_ids.device
+        steps = max(1, min(d_len, int(refine_steps)))
+        draft = torch.zeros((bsz, d_len), dtype=torch.long, device=dev)
+        masked = torch.ones((bsz, d_len), dtype=torch.bool, device=dev)
+        for r in range(steps):
+            full_ids, full_emb = self._build_prefix_bidir_embeds(prompt_ids, draft, masked)
+            out = self.forward_prefix_bidir(
+                full_ids,
+                p_len,
+                inputs_embeds=full_emb,
+                blank_kb=blank_kb,
+                disabled_channels=disabled_channels,
+            )
+            d_logits = out.logits[:, p_len:, :].float()
+            probs = F.softmax(d_logits, dim=-1)
+            conf, pred = probs.max(dim=-1)
+            draft = torch.where(masked, pred, draft)
+            if r == steps - 1:
+                masked.zero_()
+                break
+            # Confidence-scheduled unmasking: lock in ceil(remaining / steps_left) highest-conf slots
+            rem_left = steps - r
+            for b in range(bsz):
+                m_idx = torch.nonzero(masked[b], as_tuple=False).squeeze(-1)
+                if m_idx.numel() == 0:
+                    continue
+                n_lock = max(1, (int(m_idx.numel()) + rem_left - 1) // rem_left)
+                sub_c = conf[b, m_idx]
+                top_local = torch.topk(sub_c, k=min(n_lock, int(m_idx.numel()))).indices
+                masked[b, m_idx[top_local]] = False
+        if eos_id is not None:
+            for b in range(bsz):
+                eos_pos = torch.nonzero(draft[b] == int(eos_id), as_tuple=False)
+                if eos_pos.numel() > 0:
+                    first_e = int(eos_pos[0, 0].item())
+                    if first_e + 1 < d_len:
+                        draft[b, first_e + 1 :] = int(eos_id)
+        return draft
 
     def active_param_count(self) -> int:
         """Parameters actively executed per forward pass (excludes sparse external memory tables)."""
@@ -555,6 +710,7 @@ class PerTokenKVWriter(nn.Module):
         num_heads: int = 4,
         kv_slots_per_entry: int = 1,
         value_bottleneck_dim: int | None = None,
+        use_external_context: bool = False,
         seed: int = 0x50544B56,
     ) -> None:
         super().__init__()
@@ -562,6 +718,7 @@ class PerTokenKVWriter(nn.Module):
         self.key_dim = int(key_dim)
         self.value_dim = int(value_dim)
         self.kv_slots_per_entry = max(1, int(kv_slots_per_entry))
+        self.use_external_context = bool(use_external_context)
         h = max(1, int(num_heads))
         while self.hidden_dim % h != 0 and h > 1:
             h -= 1
@@ -583,16 +740,22 @@ class PerTokenKVWriter(nn.Module):
         self.k_anchor_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         self.key_head = nn.Linear(self.hidden_dim, self.key_dim, bias=False)
 
-        # Value branch: Chunky-style bidirectional intra-chunk contextualizer
-        # + optional FULL-RESOLUTION reverse-causal suffix cross-chunk attention (chunk j sees ALL
-        #   individual tokens of chunks j..T-1, NEVER prefix 0..j-1! Set suffix_slots_per_chunk > 0
-        #   only if you explicitly want Chunky's quarter-chunk pooled K/V shortcut for huge C*W.)
-        self.v_qkv = nn.Linear(self.hidden_dim, 3 * self.hidden_dim, bias=False)
-        self.v_attn_o = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        # Value branch: when use_external_context=True (share_backbone_writer=True), the shared
+        # NanoTransformer itself performs intra-chunk bidirectional AND reverse-causal suffix
+        # cross-chunk attention with zero duplicate side-transformer attention weights!
         self.suffix_slots_per_chunk = 0  # 0 = full-resolution token-to-token K/V (exact, unpooled!)
-        self.suffix_q = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.suffix_kv = nn.Linear(self.hidden_dim, 2 * self.hidden_dim, bias=False)
-        self.suffix_o = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        if self.use_external_context:
+            self.v_qkv: nn.Linear | None = None
+            self.v_attn_o: nn.Linear | None = None
+            self.suffix_q: nn.Linear | None = None
+            self.suffix_kv: nn.Linear | None = None
+            self.suffix_o: nn.Linear | None = None
+        else:
+            self.v_qkv = nn.Linear(self.hidden_dim, 3 * self.hidden_dim, bias=False)
+            self.v_attn_o = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+            self.suffix_q = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+            self.suffix_kv = nn.Linear(self.hidden_dim, 2 * self.hidden_dim, bias=False)
+            self.suffix_o = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         self.v_mlp_fc1 = nn.Linear(self.hidden_dim, self.mlp_dim, bias=False)
         self.v_mlp_fc2 = nn.Linear(self.mlp_dim, self.hidden_dim, bias=False)
         self.v_slot_emb = nn.Parameter(torch.randn(self.kv_slots_per_entry, self.hidden_dim, generator=gen) * 0.02)
@@ -615,11 +778,16 @@ class PerTokenKVWriter(nn.Module):
             nn.init.zeros_(self.k_fc2.weight)  # exact identity cue pass-through at init!
             nn.init.zeros_(self.k_anchor_proj.weight)  # zero-init anchor residual
             nn.init.normal_(self.key_head.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
-            nn.init.normal_(self.v_qkv.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
-            nn.init.zeros_(self.v_attn_o.weight)
-            nn.init.normal_(self.suffix_q.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
-            nn.init.normal_(self.suffix_kv.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
-            nn.init.zeros_(self.suffix_o.weight)  # exact identity when single-chunk or use_suffix=False
+            if self.v_qkv is not None:
+                nn.init.normal_(self.v_qkv.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+            if self.v_attn_o is not None:
+                nn.init.zeros_(self.v_attn_o.weight)
+            if self.suffix_q is not None:
+                nn.init.normal_(self.suffix_q.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+            if self.suffix_kv is not None:
+                nn.init.normal_(self.suffix_kv.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+            if self.suffix_o is not None:
+                nn.init.zeros_(self.suffix_o.weight)  # exact identity when single-chunk or use_suffix=False
             nn.init.normal_(self.v_mlp_fc1.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
             nn.init.zeros_(self.v_mlp_fc2.weight)
             nn.init.normal_(self.v_bot.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
@@ -706,6 +874,11 @@ class PerTokenKVWriter(nn.Module):
         num_chunks_per_seq: int = 1,
         use_suffix: bool = False,
     ) -> torch.Tensor:
+        if self.use_external_context or self.v_qkv is None or self.v_attn_o is None:
+            w_dt = self.v_mlp_fc1.weight.dtype
+            h = h_tok.to(w_dt)
+            h = h + self.v_mlp_fc2(F.silu(self.v_mlp_fc1(rms_norm(h))))
+            return rms_norm(h).to(h_tok.dtype)
         bsz, seq_len, dim = h_tok.shape
         w_dt = self.v_qkv.weight.dtype
         xn = rms_norm(h_tok).to(w_dt)
@@ -909,7 +1082,7 @@ class KBKVEditor(nn.Module):
         self.kv_projs = nn.ModuleDict()
         for layer_idx in self.target_layers:
             proj = nn.Linear(self.context_dim, kv_out_dim, bias=False)
-            nn.init.normal_(proj.weight, std=proj_std, generator=gen)
+            nn.init.normal_(proj.weight, std=0.20 * proj_std, generator=gen)
             self.kv_projs[str(layer_idx)] = proj
 
         raw_init = math.atanh(max(-0.95, min(0.95, float(init_gate) / max(self.max_gate_scale, 1e-6)))) if init_gate != 0.0 else 0.0
@@ -926,7 +1099,7 @@ class KBKVEditor(nn.Module):
             self.prefix_kv_projs = nn.ModuleDict()
             for layer_idx in self.target_layers:
                 pproj = nn.Linear(self.context_dim, kv_out_dim, bias=False)
-                nn.init.normal_(pproj.weight, std=proj_std, generator=gen)
+                nn.init.normal_(pproj.weight, std=0.25 * proj_std, generator=gen)
                 self.prefix_kv_projs[str(layer_idx)] = pproj
             self.prefix_gate_k = nn.Parameter(torch.full((self.num_layers,), raw_init, dtype=torch.float32))
             self.prefix_gate_v = nn.Parameter(torch.full((self.num_layers,), raw_init, dtype=torch.float32))
@@ -953,10 +1126,12 @@ class KBKVEditor(nn.Module):
         lead_shape = hidden.shape[:-1]
         k_slots = int(slots.shape[-2])
         out_dt = hidden.dtype if hidden.is_floating_point() else torch.float32
-        w_dt = self.q_proj.weight.dtype
+        w_dt = _autocast_mm_dtype(hidden, self.q_proj.weight.dtype)
 
         q_base = self.q_proj(rms_norm(hidden).to(w_dt))
-        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots)).to(w_dt)
+        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots))
+        if s_bounded.dtype != w_dt:
+            s_bounded = s_bounded.to(w_dt)
         k_s = self.k_proj(s_bounded)
         v_s = self.v_proj(s_bounded)
         q_pref = (
@@ -978,8 +1153,10 @@ class KBKVEditor(nn.Module):
             ctx = _cross_attend_rich_slots(q_base, k_s, v_s, scores, prior, self.score_scale, self.slot_sink_logit)
             raw_kv = self.kv_projs[name](ctx.to(self.kv_projs[name].weight.dtype))
             rk, rv = raw_kv.view(*lead_shape, 2, self.num_kv_heads, self.head_dim).unbind(dim=-3)
-            delta_k[layer_idx] = (rk.float() * self._gate(self.kv_gate_k[s_i])).to(out_dt)
-            delta_v[layer_idx] = (rv.float() * self._gate(self.kv_gate_v[s_i])).to(out_dt)
+            # Soft-RMS bound additive K/V edits before gating so delta_k survives QK-Norm without exploding
+            # while strictly preserving exact 0 -> 0 blank-KB abstention!
+            delta_k[layer_idx] = (_soft_rms_bound(rk).float() * self._gate(self.kv_gate_k[s_i])).to(out_dt)
+            delta_v[layer_idx] = (_soft_rms_bound(rv).float() * self._gate(self.kv_gate_v[s_i])).to(out_dt)
 
             if (
                 q_pref is not None
@@ -994,19 +1171,23 @@ class KBKVEditor(nn.Module):
                 rpk, rpv = raw_pkv.view(
                     *lead_shape, self.num_kv_prefix_tokens, 2, self.num_kv_heads, self.head_dim
                 ).unbind(dim=-3)
-                prefix_k[layer_idx] = (rpk.float() * self._gate(self.prefix_gate_k[s_i])).to(out_dt)
-                prefix_v[layer_idx] = (rpv.float() * self._gate(self.prefix_gate_v[s_i])).to(out_dt)
+                prefix_k[layer_idx] = (_soft_rms_bound(rpk).float() * self._gate(self.prefix_gate_k[s_i])).to(out_dt)
+                prefix_v[layer_idx] = (_soft_rms_bound(rpv).float() * self._gate(self.prefix_gate_v[s_i])).to(out_dt)
                 prefix_sink[layer_idx] = self.prefix_sink_logits[s_i]
 
         return delta_k, delta_v, prefix_k, prefix_v, prefix_sink
 
 
 class KBFFNHyperLoRA(nn.Module):
-    """Channel 3: Dynamic upper-layer FFN HyperLoRA (rank 16-32) generated from the rich lattice bank.
+    """Channel 3: Dynamic upper-layer FFN fast weights generated from the rich lattice bank.
 
-    For each upper layer ``l``, cross-attends over all ``S = Q * (L + P)`` lattice slots to synthesize
-    a per-token rank-``r`` linear operator ``M(ctx) in R^{r x r}`` sandwiched between learned bases
-    ``W_down in R^{D x r}`` and ``W_up in R^{r x D}`` (exact ``0 -> 0`` on blank KB!).
+    Supports two modes:
+    - ``"direct"`` (default — mirrors Chunky's ``apply_direct_ffn_lora``): retrieved KB slots
+      directly synthesize **per-token, per-example nonlinear fast weights** ``A_kb (B,T,R,D)``
+      and ``B_kb (B,T,R,D)``, applying ``gate * silu((x @ A_kb^T) / sqrt(D)) @ (B_kb / sqrt(R))``
+      so distinct KB entries instantiate genuinely distinct nonlinear FFN neurons instead of
+      being trapped inside one fixed global rank-16 subspace! Exact ``0 -> 0`` on blank KB.
+    - ``"shared_basis"`` (legacy): global ``W_down, W_up`` with KB-generated ``(R, R)`` core.
     """
 
     def __init__(
@@ -1016,18 +1197,23 @@ class KBFFNHyperLoRA(nn.Module):
         value_dim: int,
         target_layers: Sequence[int],
         rank: int = 16,
+        direct_rank: int = 8,
+        mode: str = "direct",
         context_dim: int = 128,
         max_slots: int = 128,
         max_gate_scale: float = 1.5,
         init_gate: float = 0.25,
     ) -> None:
         super().__init__()
+        if mode not in ("direct", "shared_basis"):
+            raise ValueError(f"Unsupported KBFFNHyperLoRA mode: {mode!r}")
         self.hidden_dim = int(hidden_dim)
         self.value_dim = int(value_dim)
         self.target_layers = tuple(sorted(set(int(i) for i in target_layers)))
         self._layer_to_slot = {idx: s for s, idx in enumerate(self.target_layers)}
         self.num_layers = len(self.target_layers)
-        self.rank = max(4, int(rank))
+        self.mode = str(mode)
+        self.rank = max(4, int(direct_rank if self.mode == "direct" else rank))
         self.context_dim = int(context_dim)
         self.max_slots = int(max_slots)
         self.max_gate_scale = float(max_gate_scale)
@@ -1047,17 +1233,30 @@ class KBFFNHyperLoRA(nn.Module):
         self.w_down = nn.ModuleDict()
         self.w_up = nn.ModuleDict()
         self.core_gen = nn.ModuleDict()
+        self.a_gen = nn.ModuleDict()
+        self.b_gen = nn.ModuleDict()
         for layer_idx in self.target_layers:
             key = str(layer_idx)
-            down = nn.Linear(self.hidden_dim, self.rank, bias=False)
-            up = nn.Linear(self.rank, self.hidden_dim, bias=False)
-            core = nn.Linear(self.context_dim, self.rank * self.rank, bias=False)
-            nn.init.normal_(down.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
-            nn.init.normal_(up.weight, std=1.0 / math.sqrt(self.rank), generator=gen)
-            nn.init.normal_(core.weight, std=1.0 / math.sqrt(self.context_dim * self.rank), generator=gen)
-            self.w_down[key] = down
-            self.w_up[key] = up
-            self.core_gen[key] = core
+            if self.mode == "direct":
+                # True per-token KB-synthesized rank-R nonlinear FFN fast weights (A_kb, B_kb)
+                ag = nn.Linear(self.context_dim, self.rank * self.hidden_dim, bias=False)
+                bg = nn.Linear(self.context_dim, self.rank * self.hidden_dim, bias=False)
+                nn.init.normal_(ag.weight, std=1.0 / math.sqrt(self.context_dim), generator=gen)
+                # Textbook LoRA-lite stability: tiny B init avoids step-0 random FFN noise while keeping
+                # live step-0 gradients flowing into A, B, router, and writer simultaneously!
+                nn.init.normal_(bg.weight, std=0.02 / math.sqrt(self.context_dim), generator=gen)
+                self.a_gen[key] = ag
+                self.b_gen[key] = bg
+            else:
+                down = nn.Linear(self.hidden_dim, self.rank, bias=False)
+                up = nn.Linear(self.rank, self.hidden_dim, bias=False)
+                core = nn.Linear(self.context_dim, self.rank * self.rank, bias=False)
+                nn.init.normal_(down.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+                nn.init.normal_(up.weight, std=1.0 / math.sqrt(self.rank), generator=gen)
+                nn.init.normal_(core.weight, std=1.0 / math.sqrt(self.context_dim * self.rank), generator=gen)
+                self.w_down[key] = down
+                self.w_up[key] = up
+                self.core_gen[key] = core
 
         raw_init = math.atanh(max(-0.95, min(0.95, float(init_gate) / max(self.max_gate_scale, 1e-6)))) if init_gate != 0.0 else 0.0
         self.lora_gates = nn.Parameter(torch.full((self.num_layers,), raw_init, dtype=torch.float32))
@@ -1069,37 +1268,56 @@ class KBFFNHyperLoRA(nn.Module):
         hidden: torch.Tensor,  # (B, T, hidden_dim)
         *,
         pre_bounded: bool = False,
-    ) -> dict[int, torch.Tensor]:
-        """Precompute per-layer dynamic rank-r core matrices ``cores[layer]: (B, T, r, r)``."""
+    ) -> dict[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+        """Precompute per-layer dynamic fast weights (``(A_kb, B_kb)`` in direct mode, or ``core``)."""
         lead_shape = hidden.shape[:-1]
         k_slots = int(slots.shape[-2])
-        w_dt = self.q_proj.weight.dtype
+        w_dt = _autocast_mm_dtype(hidden, self.q_proj.weight.dtype)
         q_base = self.q_proj(rms_norm(hidden).to(w_dt))
-        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots)).to(w_dt)
+        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots))
+        if s_bounded.dtype != w_dt:
+            s_bounded = s_bounded.to(w_dt)
         k_s = self.k_proj(s_bounded)
         v_s = self.v_proj(s_bounded)
 
-        cores: dict[int, torch.Tensor] = {}
+        cores: dict[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] = {}
         for layer_idx in self.target_layers:
             s_i = self._layer_to_slot[layer_idx]
             key = str(layer_idx)
             prior = _slice_slot_prior(self.slot_attn_logits[s_i], k_slots)
             ctx = _cross_attend_rich_slots(q_base, k_s, v_s, scores, prior, self.score_scale, self.slot_sink_logit)
-            raw_core = self.core_gen[key](ctx.to(self.core_gen[key].weight.dtype))
-            cores[layer_idx] = raw_core.view(*lead_shape, self.rank, self.rank)
+            if self.mode == "direct":
+                ctx_w = ctx.to(self.a_gen[key].weight.dtype)
+                a_kb = _soft_rms_bound(self.a_gen[key](ctx_w).view(*lead_shape, self.rank, self.hidden_dim))
+                b_kb = _soft_rms_bound(self.b_gen[key](ctx_w).view(*lead_shape, self.rank, self.hidden_dim))
+                cores[layer_idx] = (a_kb, b_kb)
+            else:
+                raw_core = self.core_gen[key](ctx.to(self.core_gen[key].weight.dtype))
+                cores[layer_idx] = raw_core.view(*lead_shape, self.rank, self.rank)
         return cores
 
     def apply_layer(
-        self, layer_idx: int, x_norm: torch.Tensor, cores: dict[int, torch.Tensor]
+        self,
+        layer_idx: int,
+        x_norm: torch.Tensor,
+        cores: dict[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor | None:
-        core = cores.get(layer_idx)
-        if core is None:
+        pack = cores.get(layer_idx)
+        if pack is None:
             return None
-        key = str(layer_idx)
         s_i = self._layer_to_slot[layer_idx]
         gate = self.max_gate_scale * torch.tanh(self.lora_gates[s_i].float())
+        if isinstance(pack, tuple):
+            a_kb, b_kb = pack
+            # Nonlinear direct rank-R fast weight FFN: exact 0 -> 0 when blank KB (a_kb == 0, b_kb == 0)!
+            inv_d = self.hidden_dim ** -0.5
+            inv_r = self.rank ** -0.5
+            h = F.silu(torch.einsum("btd,btrd->btr", x_norm, a_kb.to(x_norm.dtype)) * inv_d)
+            delta = torch.einsum("btr,btrd->btd", h, b_kb.to(x_norm.dtype)) * inv_r
+            return (delta.float() * gate).to(dtype=x_norm.dtype)
+        key = str(layer_idx)
         z = self.w_down[key](x_norm)  # (B, T, r)
-        z_mod = torch.einsum("btr,btrs->bts", z.float(), core.float()).to(dtype=z.dtype)
+        z_mod = torch.einsum("btr,btrs->bts", z.float(), pack.float()).to(dtype=z.dtype)
         delta = self.w_up[key](z_mod)
         return (delta.float() * gate).to(dtype=x_norm.dtype)
 
@@ -1140,7 +1358,7 @@ class KBControlProjector(nn.Module):
         self.score_scale = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
         self.slot_sink_logit = nn.Parameter(torch.full((1,), -2.0, dtype=torch.float32))
 
-        proj_std = 1.0 / math.sqrt(self.context_dim)
+        proj_std = 0.20 / math.sqrt(self.context_dim)
         self.layer_projs = nn.ModuleDict()
         for layer_idx in self.target_layers:
             proj = nn.Linear(self.context_dim, self.hidden_dim, bias=False)
@@ -1160,10 +1378,12 @@ class KBControlProjector(nn.Module):
     ) -> dict[int, torch.Tensor]:
         k_slots = int(slots.shape[-2])
         out_dt = hidden.dtype if hidden.is_floating_point() else torch.float32
-        w_dt = self.q_proj.weight.dtype
+        w_dt = _autocast_mm_dtype(hidden, self.q_proj.weight.dtype)
 
         q_base = self.q_proj(rms_norm(hidden).to(w_dt))
-        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots)).to(w_dt)
+        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots))
+        if s_bounded.dtype != w_dt:
+            s_bounded = s_bounded.to(w_dt)
         k_s = self.k_proj(s_bounded)
         v_s = self.v_proj(s_bounded)
 
@@ -1217,7 +1437,7 @@ class KBMemoryTokenReader(nn.Module):
         nn.init.normal_(self.q_proj.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
         nn.init.normal_(self.k_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
         nn.init.normal_(self.v_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
-        nn.init.normal_(self.out_proj.weight, std=1.0 / math.sqrt(self.context_dim), generator=gen)
+        nn.init.normal_(self.out_proj.weight, std=0.25 / math.sqrt(self.context_dim), generator=gen)
 
         self.slot_attn_logits = nn.Parameter(torch.zeros(self.max_slots, dtype=torch.float32))
         self.score_scale = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
@@ -1231,8 +1451,10 @@ class KBMemoryTokenReader(nn.Module):
         self.mtr_gate = nn.Parameter(torch.tensor(raw_init, dtype=torch.float32))
 
     def prepare_kv(self, slots: torch.Tensor, *, pre_bounded: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        w_dt = self.k_proj.weight.dtype
-        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots)).to(w_dt)
+        w_dt = _autocast_mm_dtype(slots, self.k_proj.weight.dtype)
+        s_bounded = (slots if pre_bounded else _soft_rms_bound(slots))
+        if s_bounded.dtype != w_dt:
+            s_bounded = s_bounded.to(w_dt)
         return self.k_proj(s_bounded), self.v_proj(s_bounded)
 
     def apply(
@@ -1263,6 +1485,82 @@ class KBMemoryTokenReader(nn.Module):
         return (raw.float() * u_gate * gate).to(out_dt)
 
 
+class ExactKVBank:
+    """Speed-2 collision-free content-addressable KV store paired with the graded lattice DAG.
+
+    Stores exact verbatim salient ``(key, value)`` pairs (zero hashing collisions, zero simplex
+    smoothing) and returns chunked tensor-core cosine ``top_k`` hits concatenated straight into
+    the same ``(slots, scores)`` bank read by all 5 wide injection channels. Preserves exact
+    ``0 -> 0`` blank-KB abstention whenever empty!
+    """
+
+    def __init__(self) -> None:
+        self.keys_u: torch.Tensor | None = None  # (N, D_k) unit-normalized detached buffer
+        self.vals: torch.Tensor | None = None  # (N, D_v) detached buffer
+
+    def __len__(self) -> int:
+        return 0 if self.keys_u is None else int(self.keys_u.shape[0])
+
+    def clear(self) -> None:
+        self.keys_u = None
+        self.vals = None
+
+    @torch.no_grad()
+    def set_entries(self, keys: torch.Tensor, vals: torch.Tensor) -> None:
+        if keys.shape[0] == 0:
+            self.clear()
+            return
+        store_dt = torch.bfloat16 if keys.device.type == "cuda" else torch.float32
+        self.keys_u = F.normalize(keys.detach().float(), dim=-1, eps=1e-6).to(store_dt).contiguous()
+        self.vals = vals.detach().to(store_dt).contiguous()
+
+    def lookup(
+        self,
+        multi_q: torch.Tensor,  # (B, T, Q, D_k)
+        top_k: int,
+        *,
+        extra_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        k_req = int(top_k)
+        if k_req <= 0:
+            return None
+        dev = multi_q.device
+        mm_dt = torch.bfloat16 if (dev.type == "cuda" and torch.is_autocast_enabled()) else torch.float32
+        k_parts: list[torch.Tensor] = []
+        v_parts: list[torch.Tensor] = []
+        if self.keys_u is not None and self.vals is not None and self.keys_u.shape[0] > 0:
+            k_parts.append(self.keys_u.to(device=dev, dtype=mm_dt))
+            v_parts.append(self.vals.to(device=dev, dtype=mm_dt))
+        if extra_kv is not None and extra_kv[0].shape[0] > 0:
+            ek, ev = extra_kv
+            k_parts.append(F.normalize(ek.float(), dim=-1, eps=1e-6).to(device=dev, dtype=mm_dt))
+            v_parts.append(ev.to(device=dev, dtype=mm_dt))
+        if not k_parts:
+            return None
+        k_all = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
+        v_all = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
+        n_mem = int(k_all.shape[0])
+        k_sel = min(k_req, n_mem)
+
+        bsz, seq_len, n_q, d_k = multi_q.shape
+        q_flat = F.normalize(multi_q.float(), dim=-1, eps=1e-6).to(mm_dt).reshape(bsz * seq_len, n_q, d_k)
+        total_bt = bsz * seq_len
+        block = 256 if n_mem > 4096 else 512
+        sc_chunks: list[torch.Tensor] = []
+        idx_chunks: list[torch.Tensor] = []
+        k_t = k_all.transpose(0, 1)  # (D_k, N)
+        for st in range(0, total_bt, block):
+            qb = q_flat[st : st + block]  # (blk, Q, D_k)
+            sim_q = torch.matmul(qb, k_t).amax(dim=1).float()  # (blk, N)
+            top_sim, top_i = torch.topk(sim_q, k=k_sel, dim=-1)
+            sc_chunks.append(0.5 * (top_sim + 1.0))
+            idx_chunks.append(top_i)
+        scores_ex = torch.cat(sc_chunks, dim=0).view(bsz, seq_len, k_sel)
+        idx_ex = torch.cat(idx_chunks, dim=0).view(-1)
+        slots_ex = v_all.index_select(0, idx_ex).view(bsz, seq_len, k_sel, v_all.shape[-1])
+        return slots_ex, scores_ex
+
+
 class NanoLatticeModel(BaseBenchModel):
     """Arm 4: Full ``werg/lattice-memory`` integrated onto the 2026 NanoChat backbone with all 5 KB channels."""
 
@@ -1276,10 +1574,14 @@ class NanoLatticeModel(BaseBenchModel):
         num_queries: int = 4,
         num_kv_prefix_tokens: int = 4,
         hyper_lora_rank: int = 16,
+        hyper_lora_mode: str = "direct",
+        channel_dropout_prob: float = 0.20,
         channel_context_dim: int | None = None,
         init_gate: float = 0.25,
         num_read_stages: int = 1,
         writer_mode: str = "doc_pooled",
+        share_backbone_writer: bool = False,
+        exact_kv_top_k: int = 0,
         kv_salience_top_k: int = 0,
         kv_slots_per_entry: int = 1,
         value_bottleneck_dim: int | None = None,
@@ -1289,6 +1591,11 @@ class NanoLatticeModel(BaseBenchModel):
         if writer_mode not in ("doc_pooled", "per_token"):
             raise ValueError(f"Unsupported writer_mode: {writer_mode!r}; expected 'doc_pooled' or 'per_token'")
         self.writer_mode = str(writer_mode)
+        self.share_backbone_writer = bool(share_backbone_writer)
+        self.exact_kv_top_k = max(0, int(exact_kv_top_k))
+        self.exact_kv_bank = ExactKVBank()
+        self.hyper_lora_mode = str(hyper_lora_mode)
+        self.channel_dropout_prob = max(0.0, min(0.8, float(channel_dropout_prob)))
         self.kv_salience_top_k = max(0, int(kv_salience_top_k))
         self.kv_slots_per_entry = max(1, int(kv_slots_per_entry))
         self.num_read_stages = max(1, min(3, int(num_read_stages)))
@@ -1300,7 +1607,6 @@ class NanoLatticeModel(BaseBenchModel):
             dyadic_depths=(2, 3, 4, 5, 6),
             router_hidden_dim=min(512, max(256, lm_config.n_embd * 2)),
             router_num_layers=2,
-            state_conditioned_router=True,
             dtype="bfloat16",
             seed=seed,
         )
@@ -1352,6 +1658,7 @@ class NanoLatticeModel(BaseBenchModel):
                 num_heads=lm_config.n_head,
                 kv_slots_per_entry=self.kv_slots_per_entry,
                 value_bottleneck_dim=value_bottleneck_dim,
+                use_external_context=self.share_backbone_writer,
                 seed=seed + 303,
             )
             if self.writer_mode == "per_token"
@@ -1379,11 +1686,12 @@ class NanoLatticeModel(BaseBenchModel):
 
         target_layers = lm_config.upper_layers
         rich_k = self.num_queries * (1 + self.memory.num_levels + self.lattice_config.num_paths)
-        max_slots = max(64, rich_k)
+        max_slots = max(64, rich_k + self.exact_kv_top_k)
+        # Remove hidden 256D channel bottleneck: allow full min(n_embd, value_dim) up to 768D when not specified!
         ctx_dim = (
             int(channel_context_dim)
             if channel_context_dim is not None
-            else min(256, max(128, min(lm_config.n_embd, self.lattice_config.value_dim)))
+            else min(768, max(128, min(lm_config.n_embd, self.lattice_config.value_dim)))
         )
 
         # All 5 injection channels active simultaneously over ALL Q * (L + P) rich slots!
@@ -1398,12 +1706,16 @@ class NanoLatticeModel(BaseBenchModel):
             max_slots=max_slots,
             init_gate=init_gate,
         )
+        # Keep direct per-token fast-weight generator compact when ctx_dim is very wide (512-768D)
+        lora_ctx = min(ctx_dim, 256) if self.hyper_lora_mode == "direct" else ctx_dim
         self.ffn_hyper_lora = KBFFNHyperLoRA(
             hidden_dim=lm_config.n_embd,
             value_dim=self.lattice_config.value_dim,
             target_layers=target_layers,
             rank=hyper_lora_rank,
-            context_dim=ctx_dim,
+            direct_rank=max(4, min(16, hyper_lora_rank // 2)),
+            mode=self.hyper_lora_mode,
+            context_dim=lora_ctx,
             max_slots=max_slots,
             init_gate=init_gate,
         )
@@ -1413,14 +1725,15 @@ class NanoLatticeModel(BaseBenchModel):
             target_layers=target_layers,
             context_dim=ctx_dim,
             max_slots=max_slots,
-            init_gate=init_gate * 1.5,
+            init_gate=init_gate,
         )
+        # Match MTR init_gate with upstream channels (prevents 3x-gate logit short-circuit starving upstream channels!)
         self.memory_token_reader = KBMemoryTokenReader(
             hidden_dim=lm_config.n_embd,
             value_dim=self.lattice_config.value_dim,
             context_dim=ctx_dim,
             max_slots=max_slots,
-            init_gate=max(0.50, init_gate * 3.0),
+            init_gate=init_gate,
         )
 
         # Warm-start slot priors toward the exact reconstructed full-lattice residual sum (slot 0 per query)
@@ -1455,6 +1768,7 @@ class NanoLatticeModel(BaseBenchModel):
         # and offline source_writer MLP which only runs at ingestion time).
         extra = (
             sum(p.numel() for p in self.memory.router.parameters())
+            + sum(p.numel() for p in self.memory.walker.parameters())
             + self.memory.level_logits.numel()
             + sum(p.numel() for p in self.mq_projector.parameters())
             + sum(p.numel() for proj in self.stage_projectors for p in proj.parameters())
@@ -1546,7 +1860,23 @@ class NanoLatticeModel(BaseBenchModel):
         """
         if self.per_token_writer is None:
             raise RuntimeError("encode_per_token_kv requires NanoLatticeModel(..., writer_mode='per_token')")
-        if detach_backbone:
+        if self.share_backbone_writer:
+            # Shared-parameter unified writer: NanoTransformer runs ALL layers (0..n_layer-1)
+            # in bidir_chunk (causal doc ingestion) or full-res reverse_causal_suffix (hindsight)!
+            w_mode = "reverse_causal_suffix" if (use_suffix and num_chunks_per_seq > 1) else "bidir_chunk"
+            end_l = self.lm_config.n_layer - 1
+            if detach_backbone:
+                with torch.no_grad():
+                    h_doc = self.backbone.encode_hidden(
+                        doc_ids, attn_mode=w_mode, num_chunks_per_seq=num_chunks_per_seq, through_layer=end_l
+                    )
+                    tok_emb = rms_norm(self.backbone.wte(doc_ids))
+            else:
+                h_doc = self.backbone.encode_hidden(
+                    doc_ids, attn_mode=w_mode, num_chunks_per_seq=num_chunks_per_seq, through_layer=end_l
+                )
+                tok_emb = rms_norm(self.backbone.wte(doc_ids))
+        elif detach_backbone:
             with torch.no_grad():
                 h_doc = self.backbone.encode_hidden(doc_ids)
                 tok_emb = rms_norm(self.backbone.wte(doc_ids))
@@ -1600,9 +1930,11 @@ class NanoLatticeModel(BaseBenchModel):
         clear_first: bool = True,
         salience_top_k: int | None = None,
         target_memory: DifferentiableLatticeMemory | None = None,
+        target_exact_bank: ExactKVBank | None = None,
     ) -> int:
         """2-pass streaming ingestion of per-token salient KV entries into the shared graded lattice."""
         mem = self.memory if target_memory is None else target_memory
+        ex_bank = self.exact_kv_bank if target_memory is None else target_exact_bank
         was_training = self.training
         self.eval()
         total_entries = 0
@@ -1630,8 +1962,17 @@ class NanoLatticeModel(BaseBenchModel):
                     total_entries += int(valid_k.shape[0])
             if batches:
                 mem.write_two_pass(batches, clear_first=clear_first)
+                if ex_bank is not None and self.exact_kv_top_k > 0:
+                    all_ek = torch.cat([b[0] for b in batches], dim=0)
+                    all_ev = torch.cat([b[1] for b in batches], dim=0)
+                    if not clear_first and ex_bank.keys_u is not None and ex_bank.vals is not None:
+                        all_ek = torch.cat((ex_bank.keys_u.to(all_ek.device, all_ek.dtype), all_ek), dim=0)
+                        all_ev = torch.cat((ex_bank.vals.to(all_ev.device, all_ev.dtype), all_ev), dim=0)
+                    ex_bank.set_entries(all_ek, all_ev)
             elif clear_first:
                 mem.clear()
+                if ex_bank is not None:
+                    ex_bank.clear()
             return total_entries
         finally:
             if was_training:
@@ -1727,6 +2068,7 @@ class NanoLatticeModel(BaseBenchModel):
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
         sparse_overlay: SparseLatticeOverlay | None = None,
         direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         disabled_channels: Sequence[str] | None = None,
         projector: MultiQueryLatticeProjector | None = None,
     ) -> tuple[KBInjectionPayload, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
@@ -1805,6 +2147,15 @@ class NanoLatticeModel(BaseBenchModel):
             slots = bank.shared_payloads  # (B, T, Q*(1+L+P), value_dim)
             scores = bank.scores.float()  # (B, T, Q*(1+L+P))
 
+            # Speed-2 collision-free exact content-addressable KV lookup fused directly alongside
+            # the graded lattice bank (verbatim rare token / entity / API / SQL recall + zero collisions!).
+            if self.exact_kv_top_k > 0:
+                ex_hit = self.exact_kv_bank.lookup(multi_q, self.exact_kv_top_k, extra_kv=exact_kv)
+                if ex_hit is not None:
+                    ex_slots, ex_scores = ex_hit
+                    slots = torch.cat((slots, ex_slots.to(dtype=slots.dtype)), dim=-2)
+                    scores = torch.cat((scores, ex_scores.to(dtype=scores.dtype)), dim=-1)
+
             # Router balance + path separation + cross-key separation + multi-query orthogonality (train-only!)
             if self.training:
                 flat_q = multi_q.reshape(-1, self.lattice_config.key_dim)
@@ -1832,12 +2183,34 @@ class NanoLatticeModel(BaseBenchModel):
 
             conf = scores.mean(dim=-1)
 
-        # Hoist _soft_rms_bound(slots) once across all 5 channels (cuts 3-4x redundant fp32 reductions!)
+        # Independent per-channel dropout during training (Chunky M5a lesson!):
+        # prevents last-mile MTR from cannibalizing prefix_kv, kv_edits, ffn_hyperlora, & control_vectors!
         use_kv_edits = "kv_edits" not in off
         use_prefix_kv = "prefix_kv" not in off
         use_ffn_lora = "ffn_hyperlora" not in off
         use_control = "control_vectors" not in off
         use_mtr = "memory_token_reader" not in off
+        if self.training and not blank_kb and self.channel_dropout_prob > 0.0:
+            active_names = [
+                n for n, flag in (
+                    ("prefix_kv", use_prefix_kv),
+                    ("kv_edits", use_kv_edits),
+                    ("ffn_hyperlora", use_ffn_lora),
+                    ("control_vectors", use_control),
+                    ("memory_token_reader", use_mtr),
+                ) if flag
+            ]
+            if len(active_names) >= 2:
+                kept = [n for n in active_names if float(torch.rand((), device=h_mid.device).item()) >= self.channel_dropout_prob]
+                if not kept:
+                    # Never drop all channels simultaneously on a non-blank step
+                    kept = [active_names[int(torch.randint(0, len(active_names), (1,), device=h_mid.device).item())]]
+                kept_set = set(kept)
+                use_prefix_kv = use_prefix_kv and ("prefix_kv" in kept_set)
+                use_kv_edits = use_kv_edits and ("kv_edits" in kept_set)
+                use_ffn_lora = use_ffn_lora and ("ffn_hyperlora" in kept_set)
+                use_control = use_control and ("control_vectors" in kept_set)
+                use_mtr = use_mtr and ("memory_token_reader" in kept_set)
         slots_b = _soft_rms_bound(slots) if (use_kv_edits or use_prefix_kv or use_ffn_lora or use_control or use_mtr) else slots
 
         if use_kv_edits or use_prefix_kv:
@@ -1888,7 +2261,12 @@ class NanoLatticeModel(BaseBenchModel):
             "kv_delta_norm": sum(v.detach().float().abs().max() for v in delta_v.values())
             if delta_v
             else h_mid.new_zeros(()),
-            "lora_core_norm": sum(c.detach().float().abs().max() for c in lora_cores.values())
+            "lora_core_norm": sum(
+                (c[0].detach().float().abs().max() * c[1].detach().float().abs().max() / math.sqrt(float(self.lm_config.n_embd * max(1, self.ffn_hyper_lora.rank))))
+                if isinstance(c, tuple)
+                else c.detach().float().abs().max()
+                for c in lora_cores.values()
+            )
             if lora_cores
             else h_mid.new_zeros(()),
             "control_norm": sum(c.detach().float().abs().max() for c in control_deltas.values())
@@ -1899,6 +2277,79 @@ class NanoLatticeModel(BaseBenchModel):
         if multi_q_out is not None:
             diag["multi_q"] = multi_q_out
         return payload, aux_loss, conf, diag
+
+    def forward_prefix_bidir(
+        self,
+        input_ids: torch.Tensor,
+        prefix_len: int,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        kb_dropout: float = 0.0,
+        blank_kb: bool = False,
+        sparse_overlay: SparseLatticeOverlay | None = None,
+        direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        disabled_channels: Sequence[str] | None = None,
+    ) -> ModelOutput:
+        """Hybrid causal-prefix + bidirectional simultaneous draft block with ALL 5 KB channels active."""
+        aux_holder: list[torch.Tensor] = []
+        conf_holder: list[torch.Tensor] = []
+        diag_holder: list[dict[str, Any]] = []
+
+        def hook(h_mid: torch.Tensor, _ids: torch.Tensor) -> KBInjectionPayload:
+            payload, aux, conf, diag = self._build_kb_payload(
+                h_mid,
+                kb_dropout=kb_dropout,
+                blank_kb=blank_kb,
+                sparse_overlay=sparse_overlay,
+                direct_kv=direct_kv,
+                exact_kv=exact_kv,
+                disabled_channels=disabled_channels,
+            )
+            aux_holder.append(aux)
+            conf_holder.append(conf)
+            diag_holder.append(diag)
+            return payload
+
+        stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None
+        if self.stage_after_layers and len(self.stage_projectors) > 0:
+            stage_hooks = {}
+            for s_idx, after_layer in enumerate(self.stage_after_layers):
+                proj_s: MultiQueryLatticeProjector = self.stage_projectors[s_idx]  # type: ignore[assignment]
+
+                def _make_pb_stage(p_mod: MultiQueryLatticeProjector) -> Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload]:
+                    def _hook_s(h_s: torch.Tensor, _ids: torch.Tensor) -> KBInjectionPayload:
+                        payload_s, aux_s, conf_s, diag_s = self._build_kb_payload(
+                            h_s,
+                            kb_dropout=kb_dropout,
+                            blank_kb=blank_kb,
+                            sparse_overlay=sparse_overlay,
+                            direct_kv=direct_kv,
+                            exact_kv=exact_kv,
+                            disabled_channels=disabled_channels,
+                            projector=p_mod,
+                        )
+                        aux_holder.append(aux_s)
+                        conf_holder.append(conf_s)
+                        diag_holder.append(diag_s)
+                        return payload_s
+
+                    return _hook_s
+
+                stage_hooks[after_layer] = _make_pb_stage(proj_s)
+
+        logits = self.backbone(
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            split_hook=hook,
+            stage_hooks=stage_hooks,
+            attn_mode="prefix_bidir",
+            prefix_len=int(prefix_len),
+        )
+        aux_out = sum(aux_holder) / float(len(aux_holder)) if aux_holder else logits.new_zeros(())
+        conf_out = sum(conf_holder) / float(len(conf_holder)) if conf_holder else None
+        extras: dict[str, Any] = diag_holder[0] if diag_holder else {}
+        return ModelOutput(logits=logits, loss=None, aux_loss=aux_out, confidence=conf_out, extras=extras)
 
     def forward(
         self,
@@ -1912,6 +2363,7 @@ class NanoLatticeModel(BaseBenchModel):
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
         sparse_overlay: SparseLatticeOverlay | None = None,
         direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         disabled_channels: Sequence[str] | None = None,
     ) -> ModelOutput:
         aux_holder: list[torch.Tensor] = []
@@ -1928,6 +2380,7 @@ class NanoLatticeModel(BaseBenchModel):
                 sparse_leaves=sparse_leaves,
                 sparse_overlay=sparse_overlay,
                 direct_kv=direct_kv,
+                exact_kv=exact_kv,
                 disabled_channels=disabled_channels,
             )
             aux_holder.append(aux)
@@ -1952,6 +2405,7 @@ class NanoLatticeModel(BaseBenchModel):
                             sparse_leaves=sparse_leaves,
                             sparse_overlay=sparse_overlay,
                             direct_kv=direct_kv,
+                            exact_kv=exact_kv,
                             disabled_channels=disabled_channels,
                             projector=p_mod,
                         )

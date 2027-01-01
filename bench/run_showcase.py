@@ -575,6 +575,7 @@ def run_channel_ablation(
         }
 
     leave_one_out: dict[str, Any] = {}
+    single_channel_only: dict[str, Any] = {}
     for ch in ALL_KB_CHANNELS:
         res = evaluate_queries(
             model, bench, facts, style="paraphrase_eval", device=device, disabled_channels=(ch,)
@@ -584,10 +585,16 @@ def run_channel_ablation(
             "nll_delta_when_dropped": round(res["nll"] - all_on["nll"], 4),
             "em_delta_when_dropped": round(res["exact_acc"] - all_on["exact_acc"], 4),
         }
+        other = tuple(c for c in ALL_KB_CHANNELS if c != ch)
+        res_only = evaluate_queries(
+            model, bench, facts, style="paraphrase_eval", device=device, disabled_channels=other
+        )
+        single_channel_only[ch] = res_only
     return {
         "all_5_channels": all_on,
         "live_channel_norms": live_norms,
         "leave_one_out": leave_one_out,
+        "single_channel_only": single_channel_only,
     }
 
 
@@ -979,14 +986,17 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
                 dyadic_depths=depths,
                 router_hidden_dim=router_hidden,
                 router_num_layers=2,
-                state_conditioned_router=True,
                 dtype=mem_dtype,
                 offload_min_depth=args.offload_min_depth,
                 mmap_dir=args.mmap_dir,
                 seed=args.seed,
             ),
             num_queries=args.num_queries,
+            num_kv_prefix_tokens=args.num_kv_prefix_tokens,
             hyper_lora_rank=args.hyper_lora_rank,
+            hyper_lora_mode=args.hyper_lora_mode,
+            channel_context_dim=args.channel_context_dim,
+            channel_dropout_prob=args.channel_dropout,
             writer_mode=writer_mode,
             kv_salience_top_k=kv_top_k,
             kv_slots_per_entry=kv_slots,
@@ -1044,19 +1054,32 @@ def run_text_shard_mode(args: argparse.Namespace, device: torch.device) -> dict[
                     if is_pt:
                         from bench.hindsight import run_suffix_hindsight_lm_step
 
-                        # Strictly reverse-causal suffix hindsight with direct KV attention +
-                        # unrelated cross-chunk background (NEVER writing prefixes into the KB!).
-                        h_chunks = max(2, int(getattr(args, "hindsight_chunks", 4)))
-                        mc_batch = shard.sample_multichunk_batch(
-                            "train", max(2, args.batch_size // h_chunks), h_chunks, rng, device=device
-                        )
-                        bg_batch = shard.sample_multichunk_batch("train", 2, 2, rng, device=device)[:, -1, :]
-                        loss, _ = run_suffix_hindsight_lm_step(
-                            m,
-                            mc_batch,
-                            kb_dropout=0.1,
-                            bg_chunks=bg_batch,
-                        )
+                        # Anneal reverse-causal suffix hindsight (direct_kv, crisp keyspace gradients)
+                        # into strictly causal sparse_overlay steps so router + level_logits + all 5
+                        # channels train end-to-end against the real graded lattice on ClimbMix!
+                        h_chunks = int(getattr(args, "hindsight_chunks", 0))
+                        prog = float(step) / max(1.0, float(args.steps))
+                        h_prob = float(getattr(args, "suffix_hindsight_prob", 0.7)) * max(0.0, 1.0 - prog / 0.75)
+                        use_h = h_chunks >= 2 and rng.random() < h_prob
+                        if use_h:
+                            mc_batch = shard.sample_multichunk_batch(
+                                "train", max(2, args.batch_size // h_chunks), h_chunks, rng, device=device
+                            )
+                            bg_batch = shard.sample_multichunk_batch("train", 2, 2, rng, device=device)[:, -1, :]
+                            loss, _ = run_suffix_hindsight_lm_step(
+                                m,
+                                mc_batch,
+                                kb_dropout=0.1,
+                                bg_chunks=bg_batch,
+                            )
+                        else:
+                            prev_c, inp, tgt = shard.sample_batch("train", args.batch_size, rng, device=device)
+                            wk_p, wv_p, wm_p, wtgt_p, _ = m.encode_per_token_kv(prev_c, pad_id=-1, use_suffix=False)
+                            ov = m.memory.write_sparse_overlay(wk_p[wm_p], wv_p[wm_p], differentiable=True)
+                            out = m(inp, tgt, kb_dropout=0.1, sparse_overlay=ov)
+                            assert out.loss is not None
+                            recon_l = m.per_token_val_recon_loss(wv_p, wtgt_p, wm_p)
+                            loss = out.loss + 0.03 * out.aux_loss + 0.10 * recon_l
                     else:
                         # Doc-pooled mode: split contiguous chunk into (prefix, suffix) — encode
                         # strictly the SUFFIX into direct KV attention to edit/predict the PREFIX!
@@ -1327,7 +1350,6 @@ def run_showcase(args: argparse.Namespace) -> dict[str, Any]:
         dyadic_depths=depths,
         router_hidden_dim=router_hidden,
         router_num_layers=2,
-        state_conditioned_router=True,
         dtype=mem_dtype,
         offload_min_depth=args.offload_min_depth,
         mmap_dir=args.mmap_dir,
@@ -1498,7 +1520,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--offload-min-depth", type=int, default=None, help="Optional depth >= which tables offload to disk mmap for 10B-100B+ scale")
     ap.add_argument("--mmap-dir", default=None, help="Optional directory for tiered disk mmap tables")
     ap.add_argument("--num-queries", type=int, default=4)
+    ap.add_argument("--num-kv-prefix-tokens", type=int, default=4)
+    ap.add_argument("--channel-context-dim", type=int, default=None)
     ap.add_argument("--hyper-lora-rank", type=int, default=16)
+    ap.add_argument("--hyper-lora-mode", choices=("direct", "shared_basis"), default="direct")
+    ap.add_argument("--channel-dropout", type=float, default=0.20)
     ap.add_argument("--rebuild-every", type=int, default=40, help="Steps between online Seesaw writer catch-up & 2-pass rebuild in 1B+ mode")
     ap.add_argument("--disable-channels", default="", help="Comma-separated channels to ablate (prefix_kv,kv_edits,ffn_hyperlora,control_vectors,memory_token_reader)")
     ap.add_argument("--compile", action="store_true", help="Enable torch.compile on the NanoChat backbone")

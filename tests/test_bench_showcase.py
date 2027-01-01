@@ -61,7 +61,6 @@ def _tiny_bench_and_cfg() -> tuple[MultiDomainBenchmark, NanoLMConfig, LatticeCo
         dyadic_depths=(2, 3, 4),
         router_hidden_dim=64,
         router_num_layers=2,
-        state_conditioned_router=True,
         dtype="float32",
         seed=11,
     )
@@ -161,7 +160,16 @@ def test_all_four_models_forward_and_param_accounting() -> None:
 
 def test_all_four_injection_channels_gradient_flow_and_exact_blank_abstention() -> None:
     bench, lm_cfg, lat_cfg = _tiny_bench_and_cfg()
-    model = NanoLatticeModel(lm_cfg, lattice_config=lat_cfg, num_queries=4, hyper_lora_rank=16, init_gate=0.1)
+    # Disable random channel dropout only in this deterministic connectivity check (all 5 must get grad in 1 step)
+    model = NanoLatticeModel(
+        lm_cfg,
+        lattice_config=lat_cfg,
+        num_queries=4,
+        hyper_lora_rank=16,
+        hyper_lora_mode="direct",
+        channel_dropout_prob=0.0,
+        init_gate=0.1,
+    )
     # Give lm_head / c_proj small nonzero weights so gradients flow on step 0 without needing 1 prior step
     with torch.no_grad():
         torch.nn.init.normal_(model.backbone.lm_head.weight, std=0.05)
@@ -319,12 +327,12 @@ def test_pascal_delta_kuhn_rank_exact_parity_and_boundaries() -> None:
         p_corner = torch.zeros_like(p_rand)
         p_corner[..., 0] = 1.0
         p_all = torch.cat([p_rand, p_corner], dim=0)
-        sidx, bw = mem._batched_kuhn_and_rank(p_all)
         for lvl, d in enumerate(mem.depths):
+            sidx_l, bw_l = mem._kuhn_rank_level(p_all[:, :, lvl, :], lvl)
             rv, rw = kuhn_barycentric_triangulate(p_all[:, :, lvl, :], d)
             ri = combinatorial_rank(rv, d, mem._binom)
-            assert torch.equal(sidx[:, :, lvl, :], ri), f"Rank mismatch k={k_dim}, d={d}"
-            assert torch.allclose(bw[:, :, lvl, :], rw, atol=1e-6), f"Weight mismatch k={k_dim}, d={d}"
+            assert torch.equal(sidx_l, ri), f"Rank mismatch k={k_dim}, d={d}"
+            assert torch.allclose(bw_l, rw, atol=1e-6), f"Weight mismatch k={k_dim}, d={d}"
 
 
 def test_per_token_kv_writer_multislot_and_3stage_reads() -> None:
@@ -572,18 +580,21 @@ def test_four_scaleup_pillars_multihop_procedural_bpe_pareto_and_residual_merger
 
     merger = ResidualLatticeMerger(value_dim=lat_cfg.value_dim, num_levels=model.memory.num_levels, hidden_dim=32)
     with torch.no_grad():
-        # Give output head small nonzero weight to verify exact forward_overlay == merge parity
-        merger.net[-1].weight.fill_(0.02)
+        # Give all 3 structured heads small nonzero weights to verify exact forward_overlay == merge parity
+        merger.arb_head.weight.fill_(0.02)
+        merger.delta_head.weight.fill_(0.02)
+        merger.mass_head.weight.fill_(0.02)
     ka, _ = model.encode_source_kv(da, ca, ea, pad_id=bench.tokenizer.pad_id, detach_backbone=True)
     merged_mat = merger.merge(mem_a, mem_b)
     base_m, ov = merger.forward_overlay(mem_a, mem_b)
     out_mat = merged_mat.read(ka).values.float()
     out_ov = base_m.read(ka, sparse_overlay=ov).values.float()
     assert torch.allclose(out_mat, out_ov, atol=1e-4, rtol=1e-4)
-    # Verify gradients flow through compute_overlay_from_base -> ResidualLatticeMerger parameters
+    # Verify gradients flow through compute_overlay_from_base -> all 3 ResidualLatticeMerger heads
     out_ov.square().mean().backward()
-    assert merger.net[-1].weight.grad is not None
-    assert float(merger.net[-1].weight.grad.abs().sum().item()) > 0.0
+    for head in (merger.arb_head, merger.delta_head, merger.mass_head):
+        assert head.weight.grad is not None
+        assert float(head.weight.grad.abs().sum().item()) > 0.0
 
     # Pillar 3: Iso-Active-Param Pareto Sweep smoke + scaling law math
     law = _fit_dense_scaling_law(
@@ -721,3 +732,200 @@ def test_two_stage_iterative_kb_reads_hindsight_opsd_and_capability_frontier(tmp
     assert pt_m.per_token_writer.suffix_o.weight.grad is not None
     assert float(pt_m.per_token_writer.suffix_o.weight.grad.abs().sum().item()) > 0.0
     assert float(pt_m.mq_projector.proj.weight.grad.abs().sum().item()) > 0.0
+
+
+def test_unified_attn_modes_shared_writer_and_chunk_draft() -> None:
+    """Verify NanoTransformer attn_mode zero-leak invariants, shared-backbone writer, and chunk draft."""
+    from bench.hindsight import run_suffix_hindsight_lm_step
+    from bench.nano_lm import NanoLMConfig, NanoTransformer
+    from lattice_memory import DifferentiableLatticeMemory, LatticeConfig, LatticeMemoryState
+    from lattice_memory.core import dequantize_int4_rows
+
+    torch.manual_seed(123)
+    lm_cfg = NanoLMConfig(
+        vocab_size=128,
+        max_seq_len=64,
+        n_layer=4,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=64,
+        mlp_hidden=128,
+        window_pattern="SL",
+        sliding_window=8,
+    )
+    bb = NanoTransformer(lm_cfg)
+    # NanoChat zero-inits c_proj; randomize slightly so non-zero coupling checks genuinely test attention masks.
+    with torch.no_grad():
+        for blk in bb.blocks:
+            blk.attn.c_proj.weight.normal_(std=0.1)
+        bb.lm_head.weight.normal_(std=0.1)
+    bb.eval()
+
+    # 1. bidir_chunk: exact 0.0 cross-chunk leakage
+    x2 = torch.randint(1, 100, (2, 10))
+    x2_mod = x2.clone()
+    x2_mod[0, 3] = (x2_mod[0, 3] % 90) + 10
+    if x2_mod[0, 3] == x2[0, 3]:
+        x2_mod[0, 3] += 1
+    with torch.no_grad():
+        h_a = bb.encode_hidden(x2, attn_mode="bidir_chunk")
+        h_b = bb.encode_hidden(x2_mod, attn_mode="bidir_chunk")
+    assert float((h_a[1] - h_b[1]).abs().max().item()) == 0.0
+    assert float((h_a[0, 0] - h_b[0, 0]).abs().max().item()) > 0.0
+
+    # 2. reverse_causal_suffix: chunk 1 ignores prefix chunk 0 (exact 0.0 diff!), sees suffix chunk 2 (> 0)
+    c_seq = torch.randint(1, 100, (3, 6))  # 1 sequence x 3 chunks x 6 tokens
+    c_pref_mod = c_seq.clone()
+    c_pref_mod[0, 2] = ((c_pref_mod[0, 2] + 7) % 100) + 1
+    c_suf_mod = c_seq.clone()
+    c_suf_mod[2, 4] = ((c_suf_mod[2, 4] + 7) % 100) + 1
+    with torch.no_grad():
+        r_base = bb.encode_hidden(c_seq, attn_mode="reverse_causal_suffix", num_chunks_per_seq=3)
+        r_pref = bb.encode_hidden(c_pref_mod, attn_mode="reverse_causal_suffix", num_chunks_per_seq=3)
+        r_suf = bb.encode_hidden(c_suf_mod, attn_mode="reverse_causal_suffix", num_chunks_per_seq=3)
+    assert float((r_base[1] - r_pref[1]).abs().max().item()) == 0.0
+    assert float((r_base[2] - r_pref[2]).abs().max().item()) == 0.0
+    assert float((r_base[1] - r_suf[1]).abs().max().item()) > 0.0
+    assert float((r_base[0] - r_suf[0]).abs().max().item()) > 0.0
+
+    # 3. prefix_bidir: zero draft -> prefix leakage; live bidirectional draft <-> draft coupling
+    p_len = 6
+    pb_a = torch.randint(1, 100, (1, 12))
+    pb_b = pb_a.clone()
+    pb_b[0, 9] = ((pb_b[0, 9] + 13) % 100) + 1
+    with torch.no_grad():
+        out_a = bb(pb_a, attn_mode="prefix_bidir", prefix_len=p_len)
+        out_b = bb(pb_b, attn_mode="prefix_bidir", prefix_len=p_len)
+    assert float((out_a[:, :p_len, :] - out_b[:, :p_len, :]).abs().max().item()) == 0.0
+    assert float((out_a[:, p_len, :] - out_b[:, p_len, :]).abs().max().item()) > 0.0
+
+    # 4. Shared-backbone writer (zero side attention weights!) + hindsight gradient + chunk_draft_loss/gen
+    lat_cfg = LatticeConfig(
+        key_dim=32, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3), router_hidden_dim=64, dtype="fp32", seed=5
+    )
+    m_uni = NanoLatticeModel(
+        lm_cfg,
+        lattice_config=lat_cfg,
+        num_queries=4,
+        writer_mode="per_token",
+        share_backbone_writer=True,
+        kv_salience_top_k=4,
+        init_gate=0.1,
+        channel_dropout_prob=0.0,
+    )
+    with torch.no_grad():
+        for blk in m_uni.backbone.blocks:
+            blk.attn.c_proj.weight.normal_(std=0.1)
+        m_uni.backbone.lm_head.weight.normal_(std=0.1)
+    assert m_uni.per_token_writer is not None
+    assert m_uni.per_token_writer.v_qkv is None and m_uni.per_token_writer.suffix_q is None
+    assert m_uni.per_token_writer.suffix_o is None
+
+    # Verify exact 0.0 prefix leak inside shared-backbone encode_per_token_kv
+    m_uni.eval()
+    with torch.no_grad():
+        _, v_base, _, _, _ = m_uni.encode_per_token_kv(c_seq, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+        _, v_pmod, _, _, _ = m_uni.encode_per_token_kv(c_pref_mod, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+        _, v_smod, _, _, _ = m_uni.encode_per_token_kv(c_suf_mod, pad_id=0, num_chunks_per_seq=3, use_suffix=True)
+    assert float((v_base[1] - v_pmod[1]).abs().max().item()) == 0.0
+    assert float((v_base[1] - v_smod[1]).abs().max().item()) > 0.0
+
+    # Verify reverse-causal hindsight pushes gradients into shared backbone lower blocks
+    m_uni.train()
+    chunks = torch.randint(1, 100, (2, 3, 8))
+    loss_h, st_h = run_suffix_hindsight_lm_step(m_uni, chunks)
+    assert torch.isfinite(loss_h) and st_h["direct_kv"] == 1.0
+    loss_h.backward()
+    assert m_uni.backbone.blocks[0].attn.c_q.weight.grad is not None
+    assert float(m_uni.backbone.blocks[0].attn.c_q.weight.grad.abs().sum().item()) > 0.0
+
+    # Verify chunk_draft_loss & chunk_draft_generate (R=1, 2, 4) + exact 0 -> 0 blank-KB parity
+    m_uni.zero_grad()
+    pr = torch.randint(1, 100, (2, 8))
+    tg = torch.randint(1, 100, (2, 6))
+    d_out = m_uni.chunk_draft_loss(pr, tg, blank_kb=True)
+    assert d_out.loss is not None and torch.isfinite(d_out.loss)
+    d_out.loss.backward()
+    assert m_uni.chunk_mask_embed.grad is not None and float(m_uni.chunk_mask_embed.grad.abs().sum().item()) > 0.0
+    m_uni.eval()
+    for r_steps in (1, 2, 4):
+        gen = m_uni.chunk_draft_generate(pr[:1], draft_len=6, refine_steps=r_steps, blank_kb=True)
+        assert gen.shape == (1, 6)
+    with torch.no_grad():
+        m_uni.memory.clear()
+        full_ids, full_emb = m_uni._build_prefix_bidir_embeds(pr, tg, torch.ones_like(tg, dtype=torch.bool))
+        l_blank = m_uni.forward_prefix_bidir(full_ids, pr.shape[1], inputs_embeds=full_emb, blank_kb=True).logits
+        l_empty = m_uni.forward_prefix_bidir(full_ids, pr.shape[1], inputs_embeds=full_emb, blank_kb=False).logits
+    assert float((l_blank - l_empty).abs().max().item()) == 0.0
+
+    # 5. Sparse pre-filtered overlay parity across fp32 / bf16 / int4 (blank & populated bg)
+    for dt in ("fp32", "bf16", "int4"):
+        cfg_p = LatticeConfig(key_dim=16, value_dim=32, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3), router_hidden_dim=32, dtype=dt, seed=9)
+        mem = DifferentiableLatticeMemory(cfg_p)
+        bk, bv = torch.randn(10, 16), torch.randn(10, 32)
+        qk = torch.randn(6, 16)
+        ov = mem.write_sparse_overlay(bk, bv, differentiable=True)
+        ro_ov = mem.read(qk, sparse_overlay=ov)
+        mem_ref = DifferentiableLatticeMemory(LatticeConfig(**{**cfg_p.__dict__, "dtype": "float32"}))
+        mem_ref.router.load_state_dict(mem.router.state_dict())
+        mem_ref.level_logits.data.copy_(mem.level_logits.data)
+        st_ref = mem_ref.write_functional(bk, bv, state=mem_ref.blank_state(dtype=torch.float32), differentiable=False)
+        ro_ref = mem_ref.read(qk, state=st_ref)
+        assert float((ro_ov.values - ro_ref.values).abs().max().item()) < 1e-5
+
+        # Populated background + overlay vs fp32 reference write_functional
+        mem.write_two_pass([(torch.randn(12, 16), torch.randn(12, 32))], clear_first=True)
+        bk2 = torch.randn(8, 16, requires_grad=True)
+        bv2 = torch.randn(8, 32, requires_grad=True)
+        ov2 = mem.write_sparse_overlay(bk2, bv2, differentiable=True)
+        ro_ov2 = mem.read(qk, sparse_overlay=ov2)
+        cur = mem.current_state()
+        bg_m = [m.clone().float() for m in cur.masses]
+        bg_v = [
+            dequantize_int4_rows(v, cur.val_scales[li], 32) if v.dtype == torch.uint8 else v.clone().float()
+            for li, v in enumerate(cur.val_sums)
+        ]
+        st_bg = LatticeMemoryState(masses=bg_m, val_sums=bg_v, val_scales=[None] * len(bg_m))
+        st_ref2 = mem_ref.write_functional(bk2.detach(), bv2.detach(), state=st_bg, differentiable=False)
+        ro_ref2 = mem_ref.read(qk, state=st_ref2)
+        assert float((ro_ov2.values - ro_ref2.values).abs().max().item()) < 1e-5
+        ro_ov2.values.pow(2).sum().backward()
+        assert bv2.grad is not None and float(bv2.grad.abs().sum().item()) > 0.0
+
+    # 6. Two-Speed Memory (ExactKVBank + DifferentiableLatticeMemory): exact 0 -> 0 blank abstention + live grads
+    m_2spd = NanoLatticeModel(
+        lm_cfg,
+        lattice_config=lat_cfg,
+        num_queries=4,
+        writer_mode="per_token",
+        share_backbone_writer=True,
+        exact_kv_top_k=8,
+        kv_salience_top_k=4,
+        init_gate=0.1,
+        channel_dropout_prob=0.0,
+    )
+    with torch.no_grad():
+        for blk in m_2spd.backbone.blocks:
+            blk.attn.c_proj.weight.normal_(std=0.1)
+        m_2spd.backbone.lm_head.weight.normal_(std=0.1)
+    m_2spd.eval()
+    m_2spd.memory.clear()
+    m_2spd.exact_kv_bank.clear()
+    with torch.no_grad():
+        o_b = m_2spd(pr, blank_kb=True).logits
+        o_e = m_2spd(pr, blank_kb=False).logits
+    assert float((o_b - o_e).abs().max().item()) == 0.0
+    m_2spd.train()
+    docs = torch.randint(1, 100, (3, 10))
+    wk, wv, wm, _, _ = m_2spd.encode_per_token_kv(docs, pad_id=0)
+    ov_2 = m_2spd.memory.write_sparse_overlay(wk[wm], wv[wm], differentiable=True)
+    o_2 = m_2spd(pr, pr, sparse_overlay=ov_2, exact_kv=(wk[wm], wv[wm]))
+    assert o_2.loss is not None and torch.isfinite(o_2.loss)
+    o_2.loss.backward()
+    assert m_2spd.ffn_hyper_lora.b_gen[str(lm_cfg.upper_layers[0])].weight.grad is not None
+    assert float(m_2spd.ffn_hyper_lora.b_gen[str(lm_cfg.upper_layers[0])].weight.grad.abs().sum().item()) > 0.0
+    m_2spd.eval()
+    n_ing = m_2spd.ingest_per_token_documents(docs, pad_id=0, clear_first=True)
+    assert len(m_2spd.exact_kv_bank) == n_ing and n_ing > 0
+
+

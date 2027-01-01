@@ -254,7 +254,6 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 dyadic_depths=sp.depths,
                 router_hidden_dim=min(2048, max(512, lm_cfg.n_embd * 2)),
                 router_num_layers=2,
-                state_conditioned_router=True,
                 dtype=sp.mem_dtype,
                 offload_min_depth=sp.offload_min_depth,
                 mmap_dir=mm_dir,

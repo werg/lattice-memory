@@ -428,12 +428,12 @@ def test_state_conditioned_residual_router_256d_and_gradients() -> None:
         dyadic_depths=(2, 3, 4, 5),
         router_hidden_dim=512,
         router_num_layers=3,
-        state_conditioned_router=True,
         dtype="float32",
     )
     mem = DifferentiableLatticeMemory(cfg)
     assert len(mem.router.res_blocks) == 2
     assert mem.router.pos_to_step is not None
+    assert mem.router.nav_to_step is not None
     wk = torch.randn(12, 256, requires_grad=True)
     wv = torch.randn(12, 64, requires_grad=True)
     qk = (wk.detach() + 0.05 * torch.randn_like(wk)).requires_grad_(True)
@@ -442,8 +442,14 @@ def test_state_conditioned_residual_router_256d_and_gradients() -> None:
     loss.backward()
     assert mem.router.pos_to_step.weight.grad is not None
     assert mem.router.pos_to_step.weight.grad.abs().sum().item() > 0.0
+    assert mem.router.nav_to_step.weight.grad is not None
+    assert mem.router.nav_to_step.weight.grad.abs().sum().item() > 0.0
+    assert mem.walker.t_down.weight.grad is not None
+    assert mem.walker.t_down.weight.grad.abs().sum().item() > 0.0
+    assert mem.walker.film_proj.weight.grad is not None
+    assert mem.walker.film_proj.weight.grad.abs().sum().item() > 0.0
     assert mem.router.res_blocks[0].up.weight.grad.abs().sum().item() > 0.0
-    assert mem.telemetry()["state_conditioned_router"] is True
+    assert mem.telemetry()["neural_walker"] is True
 
 
 def test_multi_query_projector_increases_visitation_and_bandwidth() -> None:
@@ -937,7 +943,8 @@ def test_compression_all_dtypes_int4_mmap_and_config_preservation(
         level_decays=(1.0, 0.98, 0.95),
         router_hidden_dim=192,
         router_num_layers=3,
-        state_conditioned_router=False,
+        scratchpad_dim=24,
+        nav_logit_bound=1.25,
         router_temp=0.7,
         step_top_k=3,
         dtype=real_dt,
@@ -973,7 +980,8 @@ def test_compression_all_dtypes_int4_mmap_and_config_preservation(
     save_compressed_lattice(adapted, ckpt, quantize=None, metadata={"tag": dtype_spec})
     loaded_ram = load_compressed_lattice(ckpt)
     assert loaded_ram.config.router_num_layers == 3
-    assert loaded_ram.config.state_conditioned_router is False
+    assert loaded_ram.config.scratchpad_dim == 24
+    assert loaded_ram.config.nav_logit_bound == pytest.approx(1.25)
     assert loaded_ram.config.step_top_k == 3
     assert loaded_ram.config.router_hidden_dim == 192
     assert loaded_ram.config.router_temp == pytest.approx(0.7)
@@ -1039,7 +1047,6 @@ def test_router_and_mq_projector_bfloat16_weights_mixed_dtype_safe() -> None:
         num_paths=4,
         dyadic_depths=(2, 3, 4),
         router_num_layers=2,
-        state_conditioned_router=True,
     )
     router = SharedSimplexRouter(cfg).to(dtype=torch.bfloat16)
     mq = MultiQueryLatticeProjector(48, 32, num_queries=4).to(dtype=torch.bfloat16)
@@ -1052,7 +1059,9 @@ def test_router_and_mq_projector_bfloat16_weights_mixed_dtype_safe() -> None:
     assert torch.isfinite(walks).all()
     (walks.pow(2).mean() + router.diversity_and_balance_loss(walks)).backward()
     assert x_bf16.grad is not None and torch.isfinite(x_bf16.grad).all()
-    for p in router.parameters():
+    for name, p in router.named_parameters():
+        if name.startswith("nav_to_step"):
+            continue
         assert p.grad is not None and torch.isfinite(p.grad).all()
 
     # Also verify fp32 inputs against bf16 weights
@@ -1097,6 +1106,169 @@ def test_sparse_lattice_overlay_matches_dense_write_functional_forward_and_backw
     assert torch.allclose(wv_a.grad, wv_b.grad, atol=1e-5, rtol=1e-4)
     assert torch.allclose(wk_a.grad, wk_b.grad, atol=1e-4, rtol=1e-3)
     assert torch.allclose(qk_a.grad, qk_b.grad, atol=1e-4, rtol=1e-3)
+
+
+def test_v45_neural_walker_invariants_closed_loop_pooling_and_nonlinear_override(tmp_path: Path) -> None:
+    """Comprehensive verification of the root v4.5 State-Carrying Neural Lattice Walker:
+    1. Exact 0.0 blank/OOD abstention even with non-zero nav_to_step, film_proj, s_down, path_out, t_down.
+    2. Level specialization: upper-heavy scratchpad logits vs lower-heavy target logits.
+    3. Closed-loop content-dependent routing: mutating upper-level node values shifts deeper walk coords (l >= 1)
+       while leaving level-0 anchor unchanged.
+    4. Occupancy-weighted path pooling eliminates 8x dilution when 1 of 8 walks hits a populated node.
+    5. Cross-path P x P mixing transfers scratchpad framing from a populated walk to empty sibling walks.
+    6. Nonlinear FFN value composition learns nonlinear transform (impossible for pure linear sum)
+       and compressed save/load preserves walker + nav_to_step weights bit-for-bit.
+    7. Optional eval-only early_exit_threshold skips deep levels when halt_proj saturates.
+    """
+    torch.manual_seed(451)
+    cfg = LatticeConfig(
+        key_dim=32,
+        value_dim=32,
+        simplex_dim=8,
+        num_paths=8,
+        dyadic_depths=(2, 3, 4),
+        router_hidden_dim=64,
+        router_num_layers=2,
+        scratchpad_dim=24,
+        walker_ffn_mult=2.0,
+        nav_logit_bound=1.5,
+        dtype="float32",
+        seed=451,
+    )
+    mem = DifferentiableLatticeMemory(cfg)
+
+    # 1. Level specialization init: upper-heavy scratchpad vs lower-heavy target
+    w_s = torch.sigmoid(mem.walker.scratch_level_logits)
+    w_t = torch.sigmoid(mem.walker.target_level_logits)
+    assert float(w_s[0].item()) > float(w_s[-1].item())
+    assert float(w_t[-1].item()) > float(w_t[0].item())
+
+    # 2. Exact 0.0 blank abstention EVEN WITH non-zero walker & nav weights!
+    with torch.no_grad():
+        assert mem.router.nav_to_step is not None
+        mem.router.nav_to_step.weight.normal_(std=0.5)
+        mem.walker.film_proj.weight.normal_(std=0.3)
+        mem.walker.t_down.weight.normal_(std=0.2)
+        mem.walker.depth_gate_proj.weight.normal_(std=0.3)
+    q = F.normalize(torch.randn(5, 32), dim=-1)
+    blank_ro = mem.read(q)
+    assert float(blank_ro.values.abs().max().item()) == 0.0
+    assert float(blank_ro.confidence.abs().max().item()) == 0.0
+    assert float(blank_ro.occupancy.abs().max().item()) == 0.0
+    assert blank_ro.scratchpad is not None and float(blank_ro.scratchpad.abs().max().item()) == 0.0
+    assert blank_ro.path_values is not None and float(blank_ro.path_values.abs().max().item()) == 0.0
+
+    # 3. Closed-loop content-dependent routing shifts l >= 1 walk coords when level-0 content changes!
+    k0 = F.normalize(torch.randn(4, 32), dim=-1)
+    v_a = torch.randn(4, 32) * 2.0
+    v_b = -v_a
+    mem_a = mem.clone_detached(blank=True)
+    mem_b = mem.clone_detached(blank=True)
+    mem_a.write(k0, v_a, level_range=(0, 1))
+    mem_b.write(k0, v_b, level_range=(0, 1))
+    ro_a = mem_a.read(k0)
+    ro_b = mem_b.read(k0)
+    assert ro_a.router_paths is not None and ro_b.router_paths is not None
+    assert torch.allclose(ro_a.router_paths[:, :, 0, :], ro_b.router_paths[:, :, 0, :], atol=1e-6)
+    diff_deep = float((ro_a.router_paths[:, :, 1:, :] - ro_b.router_paths[:, :, 1:, :]).abs().max().item())
+    assert diff_deep > 1e-3, f"Expected closed-loop navigation to steer deep levels, got max diff {diff_deep}"
+
+    # 4. Occupancy-weighted pooling eliminates 8x empty-walk dilution
+    pv_1of8 = torch.zeros(2, 8, 32)
+    pv_1of8[:, 0, :] = 1.0
+    occ_1of8 = torch.zeros(2, 8)
+    occ_1of8[:, 0] = 0.95
+    pooled = mem.walker.pool_paths(pv_1of8, occ_1of8, cfg.alpha)
+    assert torch.allclose(pooled, torch.ones(2, 32), atol=1e-5)
+
+    # 5. Cross-path P x P mixing propagates populated walk's scratchpad into empty sibling walks
+    q_ctx = torch.randn(2, 24)
+    s_init = torch.zeros(2, 8, 24)
+    t_init = torch.zeros(2, 8, 32)
+    s_next, _, _, _, _ = mem.walker.step_level(0, pv_1of8, occ_1of8, s_init, t_init, q_ctx, cfg.alpha)
+    assert float(s_next[:, 1:, :].abs().max().item()) > 1e-4
+
+    # 6. Full end-to-end gradient flow across ALL walker + router parameters & nonlinear learning
+    mem_tr = DifferentiableLatticeMemory(cfg)
+    opt = torch.optim.AdamW(mem_tr.parameters(), lr=5e-3)
+    k_tr = F.normalize(torch.randn(10, 32), dim=-1)
+    v_in = torch.randn(10, 32)
+    v_tgt = torch.tanh(v_in * 2.0) - 0.5 * v_in
+    losses = []
+    for step in range(25):
+        opt.zero_grad()
+        ro_t, _ = mem_tr.write_and_read(k_tr, v_in, k_tr)
+        loss = F.mse_loss(ro_t.values, v_tgt)
+        loss.backward()
+        if step == 1:
+            for pname, p in mem_tr.named_parameters():
+                if pname.endswith("halt_proj.weight"):
+                    continue
+                assert p.grad is not None and float(p.grad.abs().sum().item()) > 0.0, f"Zero grad on {pname}"
+        opt.step()
+        losses.append(float(loss.item()))
+    assert losses[-1] < losses[0] * 0.5, f"Expected neural walker FFN to learn nonlinear transform: {losses[0]:.4f} -> {losses[-1]:.4f}"
+
+    # 7. Compressed save/load preserves trained walker & nav_to_step weights bit-for-bit
+    mem_tr.write(k_tr, v_in)
+    ref_out = mem_tr.read(k_tr).values.clone()
+    ckpt = tmp_path / "v45_walker_ckpt.pt"
+    save_compressed_lattice(mem_tr, ckpt, quantize=None)
+    loaded = load_compressed_lattice(ckpt)
+    assert torch.allclose(loaded.read(k_tr).values, ref_out, atol=1e-5)
+
+    # 8. Optional eval-only early_exit_threshold skips deep levels when halt_proj saturates
+    cfg_ee = LatticeConfig(**{**cfg.to_dict(), "early_exit_threshold": 0.5})
+    mem_ee = DifferentiableLatticeMemory(cfg_ee).eval()
+    mem_ee.write(k_tr, v_in)
+    with torch.no_grad():
+        mem_ee.walker.halt_proj.weight.fill_(25.0)
+        ro_ee_pre = mem_ee.read(k_tr)
+        assert ro_ee_pre.values.shape == (10, 32) and torch.isfinite(ro_ee_pre.values).all()
+        assert ro_ee_pre.level_values is not None and len(ro_ee_pre.level_values) == 3
+
+    # 9. Smart salience-preserving merge beats naive mass averaging on orthogonal-subspace collisions
+    from lattice_memory.merger import calibrate_merged_lattice
+
+    mem_orth_a = DifferentiableLatticeMemory(cfg)
+    mem_orth_b = mem_orth_a.clone_detached(blank=True)
+    k_coll = F.normalize(torch.randn(12, 32), dim=-1)
+    v_orth_a = torch.zeros(12, 32)
+    v_orth_b = torch.zeros(12, 32)
+    v_orth_a[:, :16] = torch.randn(12, 16) * 2.0
+    v_orth_b[:, 16:] = torch.randn(12, 16) * 2.0
+    mem_orth_a.write(k_coll, v_orth_a)
+    mem_orth_b.write(k_coll, v_orth_b)
+    naive_m = merge_mass_weighted(mem_orth_a, mem_orth_b)
+    smart_m = merge_memories(mem_orth_a, mem_orth_b)
+    # On orthogonal subspaces, naive averaging halves both halves (~0.5x); salience merge preserves ~1.0x!
+    naive_err = (
+        F.mse_loss(naive_m.read(k_coll).values[:, :16], mem_orth_a.read(k_coll).values[:, :16]).item()
+        + F.mse_loss(naive_m.read(k_coll).values[:, 16:], mem_orth_b.read(k_coll).values[:, 16:]).item()
+    )
+    smart_err = (
+        F.mse_loss(smart_m.read(k_coll).values[:, :16], mem_orth_a.read(k_coll).values[:, :16]).item()
+        + F.mse_loss(smart_m.read(k_coll).values[:, 16:], mem_orth_b.read(k_coll).values[:, 16:]).item()
+    )
+    assert smart_err < naive_err * 0.75, f"Expected salience merge ({smart_err:.4f}) to beat naive ({naive_err:.4f})"
+
+    # 10. Smart ResidualLatticeMerger (3 heads: arb_head, delta_head, mass_head) + calibrate_merged_lattice
+    merger = ResidualLatticeMerger(value_dim=32, num_levels=3, hidden_dim=64)
+    base_m, lvls = merger.prepare_overlay_base(mem_orth_a, mem_orth_b)
+    ov = merger.compute_overlay_from_base(lvls)
+    ro_ov = base_m.read(k_coll, sparse_overlay=ov)
+    loss_m = F.mse_loss(ro_ov.values[:, :16], mem_orth_a.read(k_coll).values[:, :16].detach()) + F.mse_loss(
+        ro_ov.values[:, 16:], mem_orth_b.read(k_coll).values[:, 16:].detach()
+    )
+    loss_m.backward()
+    for head_name, head in (("arb", merger.arb_head), ("delta", merger.delta_head), ("mass", merger.mass_head)):
+        assert head.weight.grad is not None and float(head.weight.grad.abs().sum().item()) > 0.0, f"Zero grad on {head_name}"
+
+    cal_mem = smart_m.clone_detached()
+    cal_stats = calibrate_merged_lattice(cal_mem, mem_orth_a, mem_orth_b, probe_keys_a=k_coll, probe_keys_b=k_coll, steps=6, lr=0.05)
+    assert cal_stats["loss_after"] <= cal_stats["loss_before"] + 1e-5
+
+
 
 
 

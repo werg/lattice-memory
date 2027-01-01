@@ -23,6 +23,7 @@ from lattice_memory.core import (
     LatticeConfig,
     LatticeMemoryState,
     LatticeReadout,
+    LatticeValueWalker,
     LayeredLatticeBank,
     MultiOrderLatticeBank,
     MultiQueryLatticeProjector,
@@ -33,6 +34,7 @@ from lattice_memory.core import (
     combinatorial_rank,
     combinatorial_unrank,
     kuhn_barycentric_triangulate,
+    kuhn_rank_and_weights_level,
     level_cardinality,
     promote_delta_into,
     quantize_int4_rows,
@@ -41,6 +43,7 @@ from lattice_memory.core import (
 from lattice_memory.merger import (
     MergeDiagnostics,
     ResidualLatticeMerger,
+    calibrate_merged_lattice,
     merge_many,
     merge_mass_weighted,
     merge_memories,

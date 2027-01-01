@@ -297,6 +297,16 @@ class RealTextShardBenchmark:
         safe = targets.clamp(0, tbl.shape[0] - 1)
         return (targets >= 0) & tbl[safe]
 
+    def corpus_echo_mask(self, targets: torch.Tensor, corpus_chunks: torch.Tensor) -> torch.Tensor:
+        """Rare tokens in ``targets`` that actually appeared inside the causal ingested ``corpus_chunks``."""
+        in_corpus = torch.zeros(self.vocab_size, dtype=torch.bool, device=targets.device)
+        if corpus_chunks.numel() > 0:
+            c_safe = corpus_chunks.to(targets.device).clamp(0, self.vocab_size - 1)
+            in_corpus.scatter_(0, c_safe.reshape(-1), True)
+        rare_m = self.rare_token_mask(targets)
+        safe = targets.clamp(0, self.vocab_size - 1)
+        return rare_m & in_corpus[safe]
+
     def nll_to_bpb(self, nll_nats: float) -> float:
         """Convert nat-per-token cross-entropy into tokenizer-agnostic Bits-per-Byte (BPB)."""
         return float(nll_nats) / (math.log(2.0) * max(self.bytes_per_token, 1e-6))
@@ -349,6 +359,27 @@ class RealTextShardBenchmark:
             torch.stack(inp_list, dim=0).to(device),
             torch.stack(tgt_list, dim=0).to(device),
         )
+
+    def sample_multichunk_batch(
+        self,
+        split: str,
+        batch_size: int,
+        num_chunks: int,
+        rng: random.Random,
+        *,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Sample contiguous multi-chunk sequences ``(B, C, T)`` for reverse-causal suffix hindsight warmup."""
+        stream = self.train_tokens if split == "train" else self.val_tokens
+        t_len = self.seq_len
+        c_cnt = max(2, int(num_chunks))
+        total_span = c_cnt * t_len
+        max_start = max(0, len(stream) - total_span)
+        seqs: list[torch.Tensor] = []
+        for _ in range(batch_size):
+            st = rng.randint(0, max_start)
+            seqs.append(stream[st : st + total_span].view(c_cnt, t_len))
+        return torch.stack(seqs, dim=0).to(device)
 
     def summary(self) -> dict[str, Any]:
         return {

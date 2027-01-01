@@ -358,6 +358,7 @@ def save_compressed_lattice(
     payload["level_logits"] = mem.level_logits.detach().cpu()
     if include_router:
         payload["router_state_dict"] = {k: v.detach().cpu() for k, v in mem.router.state_dict().items()}
+        payload["walker_state_dict"] = {k: v.detach().cpu() for k, v in mem.walker.state_dict().items()}
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
     os.close(fd)
@@ -399,7 +400,9 @@ def load_compressed_lattice(
         # Ensure loading into an existing mmap_dir starts cleanly rather than doubling prior data
         mem.clear()
     if "router_state_dict" in payload and payload["router_state_dict"] is not None:
-        mem.router.load_state_dict(payload["router_state_dict"])
+        mem.router.load_state_dict(payload["router_state_dict"], strict=False)
+    if "walker_state_dict" in payload and payload["walker_state_dict"] is not None:
+        mem.walker.load_state_dict(payload["walker_state_dict"], strict=False)
     if "level_logits" in payload and payload["level_logits"] is not None:
         mem.level_logits.copy_(payload["level_logits"].to(device))
     apply_sparse_delta(mem, delta, scale=1.0)

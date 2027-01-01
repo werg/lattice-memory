@@ -26,7 +26,6 @@ Architecture (faithful to 2026 ``nanochat/gpt.py``):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
 from typing import Callable, Iterable
 
 import torch
@@ -271,6 +270,29 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return torch.stack((out1, out2), dim=-1).flatten(-2).to(x.dtype)
 
 
+def _reverse_causal_suffix_mask(
+    num_chunks: int, chunk_len: int, device: torch.device
+) -> torch.Tensor:
+    """Boolean mask ``(1, 1, C*W, C*W)`` allowing chunk ``q_c`` to attend to ``k_c >= q_c`` (NEVER prefix ``k_c < q_c``!)."""
+    tot = int(num_chunks) * int(chunk_len)
+    c_idx = torch.arange(tot, device=device) // int(chunk_len)
+    return (c_idx.unsqueeze(0) >= c_idx.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+
+
+def _prefix_bidir_mask(
+    seq_len: int, prefix_len: int, device: torch.device
+) -> torch.Tensor:
+    """Boolean mask ``(1, 1, T, T)``: prefix ``< P`` is strictly causal; draft ``>= P`` sees all prefix + bidir draft."""
+    pos = torch.arange(seq_len, device=device)
+    q_p = pos.unsqueeze(1)
+    k_p = pos.unsqueeze(0)
+    pref = max(0, min(int(seq_len), int(prefix_len)))
+    is_prefix_q = q_p < pref
+    causal_ok = k_p <= q_p
+    draft_ok = (k_p < pref) | (k_p >= pref)  # draft attends to entire prefix AND bidirectionally within draft
+    return torch.where(is_prefix_q, causal_ok, draft_ok).unsqueeze(0).unsqueeze(0)
+
+
 def _sliding_window_causal_mask(seq_len: int, window_size: int, device: torch.device) -> torch.Tensor:
     """Boolean causal mask ``(1, 1, T, T)`` where True = allowed attention."""
     pos = torch.arange(seq_len, device=device)
@@ -291,19 +313,21 @@ def attend_kb_prefix(
     virtual sink at ``log(1 + M) + sink_logit`` so attention weights smoothly adapt to prefix count.
     """
     bsz, h_q, seq_len, hd = q.shape
-    m_tok = int(prefix_k.shape[2])
     h_kv = int(prefix_k.shape[3])
     groups = h_q // h_kv
     q_g = q.float().view(bsz, h_kv, groups, seq_len, hd)
-    pk = prefix_k.float().permute(0, 3, 1, 2, 4).unsqueeze(2)  # (B, Hkv, 1, T, M, hd)
+    # Match QK-Norm scale on virtual KB keys so dot products live on the same unit-RMS scale as real tokens
+    # (prevents small unnormalized prefix_k from getting drowned out by the virtual abstention sink!).
+    pk = rms_norm(prefix_k.float()).permute(0, 3, 1, 2, 4).unsqueeze(2)  # (B, Hkv, 1, T, M, hd)
     pv = prefix_v.float().permute(0, 3, 1, 2, 4).unsqueeze(2)  # (B, Hkv, 1, T, M, hd)
     logits = (q_g.unsqueeze(-2) * pk).sum(dim=-1) * float(scale)  # (B, Hkv, G, T, M)
 
-    sink_base = math.log(1.0 + float(m_tok))
+    # Zero-centered learnable sink (avoid +log(1+M)=+1.61 bias starving step-0 gradients).
+    # Exact 0.0 output whenever prefix_v == 0 (blank KB abstention) is strictly preserved!
     if sink_logit is not None:
-        sink_val = sink_logit.float().reshape(1, 1, 1, 1, 1) + sink_base
+        sink_val = sink_logit.float().reshape(1, 1, 1, 1, 1)
     else:
-        sink_val = logits.new_full((1, 1, 1, 1, 1), sink_base)
+        sink_val = logits.new_full((1, 1, 1, 1, 1), -0.5)
     sink_col = sink_val.expand(bsz, h_kv, groups, seq_len, 1)
     weights = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
     out = (weights.unsqueeze(-1) * pv).sum(dim=-2)  # (B, Hkv, G, T, hd)
@@ -343,6 +367,9 @@ class NanoAttention(nn.Module):
         *,
         ve: torch.Tensor | None = None,
         kb: KBInjectionPayload | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         q = self.c_q(x).view(bsz, seq_len, self.n_head, self.head_dim)
@@ -364,7 +391,8 @@ class NanoAttention(nn.Module):
             if dv is not None:
                 v = v + dv.to(device=v.device, dtype=v.dtype)
 
-        # RoPE then parameter-free QK-Norm (exact 2026 nanochat order)
+        # RoPE (chunk-local 0..W-1 for reverse_causal_suffix so positions match causal ingestion!)
+        # then parameter-free QK-Norm (exact 2026 nanochat order)
         q = apply_rope(q.transpose(1, 2), cos, sin)  # (B, Hq, T, hd)
         k = apply_rope(k.transpose(1, 2), cos, sin)  # (B, Hkv, T, hd)
         if self.qk_norm:
@@ -378,7 +406,30 @@ class NanoAttention(nn.Module):
         else:
             k_rep, v_rep = k, v
 
-        if self.window_size is not None and seq_len > self.window_size:
+        if attn_mode == "bidir_chunk":
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False)
+        elif attn_mode == "reverse_causal_suffix" and num_chunks_per_seq > 1 and bsz % num_chunks_per_seq == 0:
+            c_cnt = int(num_chunks_per_seq)
+            b_seq = bsz // c_cnt
+            # Reshape (B_seq*C, H, W, hd) -> (B_seq, H, C*W, hd): full-res unpooled token-to-token k_c >= q_c!
+            q_s = q.view(b_seq, c_cnt, self.n_head, seq_len, self.head_dim).permute(0, 2, 1, 3, 4).reshape(
+                b_seq, self.n_head, c_cnt * seq_len, self.head_dim
+            )
+            k_s = k_rep.view(b_seq, c_cnt, self.n_head, seq_len, self.head_dim).permute(0, 2, 1, 3, 4).reshape(
+                b_seq, self.n_head, c_cnt * seq_len, self.head_dim
+            )
+            v_s = v_rep.view(b_seq, c_cnt, self.n_head, seq_len, self.head_dim).permute(0, 2, 1, 3, 4).reshape(
+                b_seq, self.n_head, c_cnt * seq_len, self.head_dim
+            )
+            rc_mask = _reverse_causal_suffix_mask(c_cnt, seq_len, q.device)
+            out_s = F.scaled_dot_product_attention(q_s, k_s, v_s, attn_mask=rc_mask, is_causal=False)
+            attn_out = out_s.view(b_seq, self.n_head, c_cnt, seq_len, self.head_dim).permute(0, 2, 1, 3, 4).reshape(
+                bsz, self.n_head, seq_len, self.head_dim
+            )
+        elif attn_mode == "prefix_bidir" and prefix_len is not None:
+            pb_mask = _prefix_bidir_mask(seq_len, prefix_len, q.device)
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=pb_mask, is_causal=False)
+        elif self.window_size is not None and seq_len > self.window_size:
             mask = _sliding_window_causal_mask(seq_len, self.window_size, q.device)
             attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask, is_causal=False)
         else:
@@ -444,8 +495,20 @@ class NanoBlock(nn.Module):
         *,
         ve: torch.Tensor | None = None,
         kb: KBInjectionPayload | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(rms_norm(x), cos, sin, ve=ve, kb=kb)
+        x = x + self.attn(
+            rms_norm(x),
+            cos,
+            sin,
+            ve=ve,
+            kb=kb,
+            attn_mode=attn_mode,
+            num_chunks_per_seq=num_chunks_per_seq,
+            prefix_len=prefix_len,
+        )
         x = x + self.mlp(rms_norm(x), kb=kb)
         # Channel 4: Full-lattice multi-layer control/steering vector
         if kb is not None:
@@ -513,27 +576,76 @@ class NanoTransformer(nn.Module):
         sin: torch.Tensor,
         *,
         kb: KBInjectionPayload | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
     ) -> torch.Tensor:
         r_lam = self.resid_lambdas[layer_idx].to(dtype=x.dtype)
         x0_lam = self.x0_lambdas[layer_idx].to(dtype=x.dtype)
         x = r_lam * x + x0_lam * x0
         ve = self.value_embeds[str(layer_idx)](input_ids) if (input_ids is not None and str(layer_idx) in self.value_embeds) else None
-        return self.blocks[layer_idx](x, cos, sin, ve=ve, kb=kb)
+        return self.blocks[layer_idx](
+            x,
+            cos,
+            sin,
+            ve=ve,
+            kb=kb,
+            attn_mode=attn_mode,
+            num_chunks_per_seq=num_chunks_per_seq,
+            prefix_len=prefix_len,
+        )
 
-    def encode_hidden_with_x0(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run ``wte`` + lower layers ``0 .. query_layer`` -> ``(h_mid, x0)`` both ``(B, T, D)``."""
-        _, seq_len = input_ids.shape
-        cos, sin = self.rope.get_cos_sin(seq_len, input_ids.device)
-        x0 = rms_norm(self.wte(input_ids))
+    def encode_hidden_with_x0(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
+        through_layer: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``wte`` (or ``inputs_embeds``) + layers ``0 .. through_layer`` (default ``query_layer``)."""
+        raw_emb = inputs_embeds if inputs_embeds is not None else self.wte(input_ids)
+        seq_len = raw_emb.shape[1]
+        cos, sin = self.rope.get_cos_sin(seq_len, raw_emb.device)
+        x0 = rms_norm(raw_emb)
         x = x0
-        q_layer = int(self.config.query_layer or 0)
-        for i in range(q_layer + 1):
-            x = self._run_layer(i, x, x0, input_ids, cos, sin, kb=None)
+        end_l = int(self.config.query_layer or 0) if through_layer is None else max(0, min(self.config.n_layer - 1, int(through_layer)))
+        for i in range(end_l + 1):
+            x = self._run_layer(
+                i,
+                x,
+                x0,
+                input_ids,
+                cos,
+                sin,
+                kb=None,
+                attn_mode=attn_mode,
+                num_chunks_per_seq=num_chunks_per_seq,
+                prefix_len=prefix_len,
+            )
         return x, x0
 
-    def encode_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Run embedding + lower layers ``0 .. query_layer`` -> contextual hidden states ``(B, T, D)``."""
-        h_mid, _ = self.encode_hidden_with_x0(input_ids)
+    def encode_hidden(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
+        through_layer: int | None = None,
+    ) -> torch.Tensor:
+        """Run embedding + layers ``0 .. through_layer`` (default ``query_layer``) -> hidden states ``(B, T, D)``."""
+        h_mid, _ = self.encode_hidden_with_x0(
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            attn_mode=attn_mode,
+            num_chunks_per_seq=num_chunks_per_seq,
+            prefix_len=prefix_len,
+            through_layer=through_layer,
+        )
         return h_mid
 
     def forward_from_mid(
@@ -544,6 +656,9 @@ class NanoTransformer(nn.Module):
         input_ids: torch.Tensor | None = None,
         kb: KBInjectionPayload | None = None,
         stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
     ) -> torch.Tensor:
         """Run upper layers ``query_layer + 1 .. n_layer - 1`` + ``lm_head`` + logit softcap.
 
@@ -560,7 +675,18 @@ class NanoTransformer(nn.Module):
             x = x + active_kb.split_residual_delta.to(device=x.device, dtype=x.dtype)
         q_layer = int(self.config.query_layer or 0)
         for i in range(q_layer + 1, self.config.n_layer):
-            x = self._run_layer(i, x, x0_eff, input_ids, cos, sin, kb=active_kb)
+            x = self._run_layer(
+                i,
+                x,
+                x0_eff,
+                input_ids,
+                cos,
+                sin,
+                kb=active_kb,
+                attn_mode=attn_mode,
+                num_chunks_per_seq=num_chunks_per_seq,
+                prefix_len=prefix_len,
+            )
             if stage_hooks is not None and i in stage_hooks and input_ids is not None:
                 next_kb = stage_hooks[i](x, input_ids)
                 if next_kb is not None:
@@ -587,12 +713,31 @@ class NanoTransformer(nn.Module):
         self,
         input_ids: torch.Tensor,
         *,
+        inputs_embeds: torch.Tensor | None = None,
         split_hook: Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None] | None = None,
         stage_hooks: dict[int, Callable[[torch.Tensor, torch.Tensor], KBInjectionPayload | None]] | None = None,
+        attn_mode: str = "causal",
+        num_chunks_per_seq: int = 1,
+        prefix_len: int | None = None,
     ) -> torch.Tensor:
-        h_mid, x0 = self.encode_hidden_with_x0(input_ids)
+        h_mid, x0 = self.encode_hidden_with_x0(
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            attn_mode=attn_mode,
+            num_chunks_per_seq=num_chunks_per_seq,
+            prefix_len=prefix_len,
+        )
         kb = split_hook(h_mid, input_ids) if split_hook is not None else None
-        return self.forward_from_mid(h_mid, x0=x0, input_ids=input_ids, kb=kb, stage_hooks=stage_hooks)
+        return self.forward_from_mid(
+            h_mid,
+            x0=x0,
+            input_ids=input_ids,
+            kb=kb,
+            stage_hooks=stage_hooks,
+            attn_mode=attn_mode,
+            num_chunks_per_seq=num_chunks_per_seq,
+            prefix_len=prefix_len,
+        )
 
     def param_groups_nanochat(self) -> dict[str, list[nn.Parameter]]:
         """Partition parameters into authentic 2026 NanoChat optimizer groups."""
