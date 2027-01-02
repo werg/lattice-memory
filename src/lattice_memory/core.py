@@ -1308,7 +1308,6 @@ class LatticeValueWalker(nn.Module):
         """
         dev = pv_raw.device
         eff_alpha = self.alpha if alpha is None else float(alpha)
-        cpu_eval_fast = (not self.training) and (not torch.is_grad_enabled()) and (dev.type == "cpu")
         with _disable_autocast(dev):
             pv_f = self.project_level_read(lvl, pv_raw)
             occ_f = path_occ.float().clamp(min=0.0)
@@ -1318,16 +1317,12 @@ class LatticeValueWalker(nn.Module):
 
             # 1. Query + scratchpad-conditioned FiLM + multi-facet micro-expert node extraction (exact 0.0 on blank)
             film_in = q_exp + _rms_norm_zero_safe(s_prev)
-            if (not cpu_eval_fast) or bool(self.film_proj.weight.any().item()):
-                film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.float()))
-                pv_cond = pv_f * film_mod
-            else:
-                pv_cond = pv_f
+            film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.float()))
+            pv_cond = pv_f * film_mod
             if (
                 self.facet_router is not None
                 and self.facet_down is not None
                 and self.facet_up is not None
-                and ((not cpu_eval_fast) or bool(self.facet_up.weight.any().item()))
             ):
                 f_weights = F.softmax(F.linear(film_in, self.facet_router.weight.float()), dim=-1)  # (..., P, F)
                 f_hidden = F.linear(pv_f, self.facet_down.weight.float()).reshape(
@@ -1364,34 +1359,23 @@ class LatticeValueWalker(nn.Module):
             s_t = _rms_norm_zero_safe(s_curr)
             t_prev = target_state.float()
             w_t = torch.sigmoid(self.target_level_logits.float()[lvl])
-            if (not cpu_eval_fast) or bool(self.depth_gate_proj.weight.any().item()):
-                dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.float()))
-            else:
-                dyn_gate = 1.0
+            dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.float()))
             rem_u = 1.0 if rem_budget is None else rem_budget.float().unsqueeze(-1)
             write_g = w_t * dyn_gate * rem_u
             content_v = F.linear(pv_cond, self.val_to_target.weight.float())
-            if (not cpu_eval_fast) or bool(self.t_down.weight.any().item()):
-                t_ctx = F.linear(_rms_norm_zero_safe(t_prev), self.target_to_ctx.weight.float())
-                t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
-                t_gu = F.linear(t_in, self.t_gate_up.weight.float())
-                t_g, t_u = t_gu.chunk(2, dim=-1)
-                dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.float())
-                content_v = content_v + occ_f.unsqueeze(-1) * dy
-            if (not cpu_eval_fast) or bool(self.erase_proj.weight.any().item()):
-                erase_g = occ_f.unsqueeze(-1) * rem_u * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.float()) - 3.0)
-                step_delta = write_g * content_v - erase_g * t_prev
-            else:
-                erase_g = occ_f.unsqueeze(-1) * rem_u * (1.0 / (1.0 + math.exp(3.0)))
-                step_delta = write_g * content_v - erase_g * t_prev
+            t_ctx = F.linear(_rms_norm_zero_safe(t_prev), self.target_to_ctx.weight.float())
+            t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
+            t_gu = F.linear(t_in, self.t_gate_up.weight.float())
+            t_g, t_u = t_gu.chunk(2, dim=-1)
+            dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.float())
+            content_v = content_v + occ_f.unsqueeze(-1) * dy
+            erase_g = occ_f.unsqueeze(-1) * rem_u * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.float()) - 3.0)
+            step_delta = write_g * content_v - erase_g * t_prev
             next_target = t_prev + step_delta
 
             # 5. Occupancy-weighted path pooling & end-to-end differentiable ACT halt step probability
             lv_out = self.pool_paths(step_delta, occ_f, eff_alpha)
-            if (not cpu_eval_fast) or bool(self.halt_proj.weight.any().item()):
-                halt_step = occ_f * torch.sigmoid(F.linear(s_t, self.halt_proj.weight.float()).squeeze(-1) - 4.0)
-            else:
-                halt_step = occ_f * (1.0 / (1.0 + math.exp(4.0)))
+            halt_step = occ_f * torch.sigmoid(F.linear(s_t, self.halt_proj.weight.float()).squeeze(-1) - 4.0)
             return s_curr, next_target, step_delta, lv_out, halt_step
 
 
