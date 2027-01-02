@@ -27,6 +27,7 @@ Engineered end-to-end for externalizing 1B -> 100B+ parameters into sparse diffe
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 import math
@@ -1290,6 +1291,93 @@ class LatticeValueWalker(nn.Module):
         weights = (occ_f / denom).to(path_tensor.dtype)
         return (path_tensor * weights.unsqueeze(-1)).sum(dim=-2).float()
 
+    def _step_level_core(
+        self,
+        pv_f: torch.Tensor,
+        occ_f: torch.Tensor,
+        lvl_e: torch.Tensor,
+        w_s: torch.Tensor,
+        w_t: torch.Tensor,
+        scratchpad: torch.Tensor,
+        target_state: torch.Tensor,
+        q_ctx: torch.Tensor,
+        eff_alpha: float,
+        rem_budget: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        comp_dt = pv_f.dtype
+        occ_c = occ_f.to(comp_dt)
+        q_exp = q_ctx.to(comp_dt).unsqueeze(-2) + lvl_e  # (..., 1, Ds)
+        s_prev = scratchpad.to(comp_dt)
+
+        # 1. Query + scratchpad-conditioned FiLM + multi-facet micro-expert node extraction (exact 0.0 on blank)
+        film_in = q_exp + _rms_norm_zero_safe(s_prev).to(comp_dt)
+        film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.to(comp_dt)))
+        pv_cond = pv_f * film_mod
+        if (
+            self.facet_router is not None
+            and self.facet_down is not None
+            and self.facet_up is not None
+        ):
+            f_weights = F.softmax(
+                F.linear(film_in, self.facet_router.weight.to(comp_dt)).float(), dim=-1
+            ).to(comp_dt)  # (..., P, F)
+            f_hidden = F.linear(pv_f, self.facet_down.weight.to(comp_dt)).reshape(
+                *pv_f.shape[:-1], self.num_node_facets, self.facet_rank
+            )
+            f_sel = (f_hidden * f_weights.unsqueeze(-1)).reshape(
+                *pv_f.shape[:-1], self.num_node_facets * self.facet_rank
+            )
+            pv_cond = pv_cond + F.linear(f_sel, self.facet_up.weight.to(comp_dt))
+
+        # 2. Level-specialized upper-heavy scratchpad SwiGLU residual update (bias-free, occ-gated)
+        read_s = F.linear(pv_cond, self.val_to_scratch.weight.to(comp_dt))
+        q_gated = q_exp * occ_c.unsqueeze(-1)
+        s_in = torch.cat([_rms_norm_zero_safe(s_prev).to(comp_dt), read_s, q_gated], dim=-1)
+        s_gu = F.linear(s_in, self.s_gate_up.weight.to(comp_dt))
+        s_g, s_u = s_gu.chunk(2, dim=-1)
+        ds = F.linear(F.silu(s_g) * s_u, self.s_down.weight.to(comp_dt))
+        s_curr = s_prev + (w_s * occ_f).to(comp_dt).unsqueeze(-1) * ds
+
+        # 3. Cross-path P x P occupancy-gated mixing (populated walks inform sibling walks mid-walk)
+        if pv_f.shape[-2] > 1:
+            s_m = _rms_norm_zero_safe(s_curr).to(comp_dt)
+            q_p = F.linear(s_m, self.path_q.weight.to(comp_dt))
+            k_p = F.linear(s_m, self.path_k.weight.to(comp_dt))
+            v_p = F.linear(s_m, self.path_v.weight.to(comp_dt))
+            attn_logits = torch.matmul(q_p, k_p.transpose(-1, -2)).float() / math.sqrt(float(self.scratchpad_dim))
+            raw_w = F.softmax(attn_logits, dim=-1) * occ_f.unsqueeze(-2)
+            w_p = (raw_w / raw_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)).to(comp_dt)
+            mixed = torch.matmul(w_p, v_p)
+            s_curr = s_curr + F.linear(mixed, self.path_out.weight.to(comp_dt))
+
+        # 4. Option-2 Level-specialized gated target SwiGLU update + erase gate + ACT confidence depth budget
+        s_t = _rms_norm_zero_safe(s_curr).to(comp_dt)
+        t_prev = target_state.to(comp_dt)
+        dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.to(comp_dt)).float())
+        rem_u = 1.0 if rem_budget is None else rem_budget.float().unsqueeze(-1)
+        write_g = (w_t * dyn_gate * rem_u).to(comp_dt)
+        content_v = F.linear(pv_cond, self.val_to_target.weight.to(comp_dt))
+        t_ctx = F.linear(_rms_norm_zero_safe(t_prev).to(comp_dt), self.target_to_ctx.weight.to(comp_dt))
+        t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
+        t_gu = F.linear(t_in, self.t_gate_up.weight.to(comp_dt))
+        t_g, t_u = t_gu.chunk(2, dim=-1)
+        dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.to(comp_dt))
+        content_v = content_v + occ_c.unsqueeze(-1) * dy
+        erase_g = (
+            occ_f.unsqueeze(-1)
+            * rem_u
+            * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.to(comp_dt)).float() - 3.0)
+        ).to(comp_dt)
+        step_delta = write_g * content_v - erase_g * t_prev
+        next_target = t_prev + step_delta
+
+        # 5. Occupancy-weighted path pooling & end-to-end differentiable ACT halt step probability
+        lv_out = self.pool_paths(step_delta, occ_f, eff_alpha)
+        halt_step = occ_f * torch.sigmoid(
+            F.linear(s_t, self.halt_proj.weight.to(comp_dt)).float().squeeze(-1) - 4.0
+        )
+        return s_curr, next_target, step_delta, lv_out, halt_step
+
     def step_level(
         self,
         lvl: int,
@@ -1313,81 +1401,32 @@ class LatticeValueWalker(nn.Module):
         with _disable_autocast(dev):
             pv_f = self.project_level_read(lvl, pv_raw)
             occ_f = path_occ.float().clamp(min=0.0)
-            occ_c = occ_f.to(comp_dt)
             lvl_e = self.level_emb[lvl].to(comp_dt)
-            q_exp = q_ctx.to(comp_dt).unsqueeze(-2) + lvl_e  # (..., 1, Ds)
-            s_prev = scratchpad.to(comp_dt)
-
-            # 1. Query + scratchpad-conditioned FiLM + multi-facet micro-expert node extraction (exact 0.0 on blank)
-            film_in = q_exp + _rms_norm_zero_safe(s_prev).to(comp_dt)
-            film_mod = 1.0 + 0.5 * torch.tanh(F.linear(film_in, self.film_proj.weight.to(comp_dt)))
-            pv_cond = pv_f * film_mod
-            if (
-                self.facet_router is not None
-                and self.facet_down is not None
-                and self.facet_up is not None
-            ):
-                f_weights = F.softmax(
-                    F.linear(film_in, self.facet_router.weight.to(comp_dt)).float(), dim=-1
-                ).to(comp_dt)  # (..., P, F)
-                f_hidden = F.linear(pv_f, self.facet_down.weight.to(comp_dt)).reshape(
-                    *pv_f.shape[:-1], self.num_node_facets, self.facet_rank
-                )
-                f_sel = (f_hidden * f_weights.unsqueeze(-1)).reshape(
-                    *pv_f.shape[:-1], self.num_node_facets * self.facet_rank
-                )
-                pv_cond = pv_cond + F.linear(f_sel, self.facet_up.weight.to(comp_dt))
-
-            # 2. Level-specialized upper-heavy scratchpad SwiGLU residual update (bias-free, occ-gated)
-            read_s = F.linear(pv_cond, self.val_to_scratch.weight.to(comp_dt))
-            q_gated = q_exp * occ_c.unsqueeze(-1)
-            s_in = torch.cat([_rms_norm_zero_safe(s_prev).to(comp_dt), read_s, q_gated], dim=-1)
-            s_gu = F.linear(s_in, self.s_gate_up.weight.to(comp_dt))
-            s_g, s_u = s_gu.chunk(2, dim=-1)
-            ds = F.linear(F.silu(s_g) * s_u, self.s_down.weight.to(comp_dt))
             w_s = torch.sigmoid(self.scratch_level_logits.float()[lvl])
-            s_curr = s_prev + (w_s * occ_f).to(comp_dt).unsqueeze(-1) * ds
-
-            # 3. Cross-path P x P occupancy-gated mixing (populated walks inform sibling walks mid-walk)
-            if pv_f.shape[-2] > 1:
-                s_m = _rms_norm_zero_safe(s_curr).to(comp_dt)
-                q_p = F.linear(s_m, self.path_q.weight.to(comp_dt))
-                k_p = F.linear(s_m, self.path_k.weight.to(comp_dt))
-                v_p = F.linear(s_m, self.path_v.weight.to(comp_dt))
-                attn_logits = torch.matmul(q_p, k_p.transpose(-1, -2)).float() / math.sqrt(float(self.scratchpad_dim))
-                raw_w = F.softmax(attn_logits, dim=-1) * occ_f.unsqueeze(-2)
-                w_p = (raw_w / raw_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)).to(comp_dt)
-                mixed = torch.matmul(w_p, v_p)
-                s_curr = s_curr + F.linear(mixed, self.path_out.weight.to(comp_dt))
-
-            # 4. Option-2 Level-specialized gated target SwiGLU update + erase gate + ACT confidence depth budget
-            s_t = _rms_norm_zero_safe(s_curr).to(comp_dt)
-            t_prev = target_state.to(comp_dt)
             w_t = torch.sigmoid(self.target_level_logits.float()[lvl])
-            dyn_gate = 2.0 * torch.sigmoid(F.linear(s_t, self.depth_gate_proj.weight.to(comp_dt)).float())
-            rem_u = 1.0 if rem_budget is None else rem_budget.float().unsqueeze(-1)
-            write_g = (w_t * dyn_gate * rem_u).to(comp_dt)
-            content_v = F.linear(pv_cond, self.val_to_target.weight.to(comp_dt))
-            t_ctx = F.linear(_rms_norm_zero_safe(t_prev).to(comp_dt), self.target_to_ctx.weight.to(comp_dt))
-            t_in = torch.cat([t_ctx, read_s, s_t, q_gated], dim=-1)
-            t_gu = F.linear(t_in, self.t_gate_up.weight.to(comp_dt))
-            t_g, t_u = t_gu.chunk(2, dim=-1)
-            dy = F.linear(F.silu(t_g) * t_u, self.t_down.weight.to(comp_dt))
-            content_v = content_v + occ_c.unsqueeze(-1) * dy
-            erase_g = (
-                occ_f.unsqueeze(-1)
-                * rem_u
-                * torch.sigmoid(F.linear(s_t, self.erase_proj.weight.to(comp_dt)).float() - 3.0)
-            ).to(comp_dt)
-            step_delta = write_g * content_v - erase_g * t_prev
-            next_target = t_prev + step_delta
-
-            # 5. Occupancy-weighted path pooling & end-to-end differentiable ACT halt step probability
-            lv_out = self.pool_paths(step_delta, occ_f, eff_alpha)
-            halt_step = occ_f * torch.sigmoid(
-                F.linear(s_t, self.halt_proj.weight.to(comp_dt)).float().squeeze(-1) - 4.0
+            core_fn = self._step_level_core
+            if (
+                dev.type == "cuda"
+                and not torch.compiler.is_compiling()
+                and os.environ.get("LATTICE_COMPILE_WALKER", "1") != "0"
+            ):
+                compiled = self.__dict__.get("_compiled_step_level_core")
+                if compiled is None:
+                    compiled = torch.compile(self._step_level_core, dynamic=True)
+                    self.__dict__["_compiled_step_level_core"] = compiled
+                core_fn = compiled
+            return core_fn(
+                pv_f,
+                occ_f,
+                lvl_e,
+                w_s,
+                w_t,
+                scratchpad,
+                target_state,
+                q_ctx,
+                eff_alpha,
+                rem_budget,
             )
-            return s_curr, next_target, step_delta, lv_out, halt_step
 
 
 class MultiQueryLatticeProjector(nn.Module):
