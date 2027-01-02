@@ -74,6 +74,7 @@ class OmniRealSuite:
         agent_train_per_family: int = 320,
         agent_eval_per_family: int = 80,
         agent_families: Sequence[str] = ("dolci_tool", "sqlgym", "agent_tool", "swe_polybench", "bigcodebench"),
+        focused_tasks: Sequence[str] = (),
         seed: int = 42,
     ) -> None:
         self.tok = tok
@@ -103,6 +104,10 @@ class OmniRealSuite:
             )
             self.qa_train.extend(ag_tr)
             self.agent_eval = ag_ev
+        if focused_tasks:
+            f_keep = {f.strip() for f in focused_tasks if f.strip()}
+            self.qa_train = [e for e in self.qa_train if e.family in f_keep]
+            self.agent_eval = {k: v for k, v in self.agent_eval.items() if k in f_keep}
 
         lm_sources = [
             _SHARD_ROOT / "karpathy__climbmix-400b-shuffle/shard_00000.parquet",
@@ -430,6 +435,7 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
     amp_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     tok = load_omnideberta_tokenizer(args.model_id)
     agent_fams = tuple(x.strip() for x in args.agent_families.split(",") if x.strip())
+    focused_fams = tuple(x.strip() for x in args.focused_tasks.split(",") if x.strip())
     suite = OmniRealSuite(
         tok,
         seq_len=args.seq_len,
@@ -442,6 +448,7 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
         agent_train_per_family=args.agent_train_per_family,
         agent_eval_per_family=args.agent_eval_per_family,
         agent_families=agent_fams,
+        focused_tasks=focused_fams,
         seed=args.seed,
     )
     print(
@@ -477,6 +484,7 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
         hyper_lora_mode=args.hyper_lora_mode,
         channel_dropout_prob=args.channel_dropout,
         channel_norm_mode=args.channel_norm_mode,
+        kb_query_scope=args.kb_query_scope,
         num_read_stages=args.read_stages,
         writer_depth=args.writer_depth,
         init_gate=args.init_gate,
@@ -520,6 +528,8 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
     model.exact_kv_bank.clear()
     t0 = time.perf_counter()
     last_lm = last_qa = 0.0
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    skipped_nonfinite = 0
     for step in range(args.steps):
         # Smooth warmup + cosine decay
         prog = float(step) / max(1.0, float(args.steps))
@@ -528,14 +538,15 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
 
         lr_s = warm * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for g in opt.param_groups:
-            base = args.lr if g is opt.param_groups[0] else args.lr * args.backbone_lr_scale
+            base = float(g.get("base_lr", args.lr))
             g["lr"] = base * lr_s
 
-        opt.zero_grad()
+        opt.zero_grad(set_to_none=True)
         g_acc = max(1, int(args.grad_accum))
+        step_ok = True
         for _acc_i in range(g_acc):
             with _autocast_ctx(device, amp_dt):
-                if step % 2 == 0:
+                if step % 2 == 0 and not args.qa_only_steps:
                     hc = max(2, int(args.hindsight_chunks))
                     mc = suite.sample_lm_multichunk("train", max(1, args.batch_size // hc), hc, rng, device=device)
                     use_h = rng.random() < (0.7 * max(0.0, 1.0 - prog / 0.75))
@@ -589,12 +600,30 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
                     recon_q = model.per_token_val_recon_loss(wv, wtgt, wm)
                     loss = qa_ce + 0.03 * o_q["aux_loss"] + 0.15 * recon_q
                     last_qa = float(qa_ce.detach().item())
+            if not bool(torch.isfinite(loss).item()):
+                step_ok = False
+                break
             (loss / float(g_acc)).backward()
-        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.5)
-        opt.step()
-        if (step + 1) % max(1, args.steps // 5) == 0 or (step + 1) == args.steps:
+        if step_ok:
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            if bool(torch.isfinite(grad_norm).item()):
+                opt.step()
+            else:
+                skipped_nonfinite += 1
+                opt.zero_grad(set_to_none=True)
+        else:
+            skipped_nonfinite += 1
+            grad_norm = torch.tensor(float("nan"))
+            opt.zero_grad(set_to_none=True)
+        log_every = max(1, min(25, args.steps // 5))
+        if (step + 1) % log_every == 0 or (step + 1) == args.steps:
             ms = ((time.perf_counter() - t0) * 1000.0) / (step + 1)
-            print(f"  [omni] step {step+1}/{args.steps} | lm={last_lm:.3f} qa={last_qa:.3f} | {ms:.1f} ms/step", flush=True)
+            pk_gb = (float(torch.cuda.max_memory_allocated(device)) / float(1 << 30)) if device.type == "cuda" else 0.0
+            print(
+                f"  [omni] step {step+1}/{args.steps} | lm={last_lm:.3f} qa={last_qa:.3f} "
+                f"| gnorm={float(grad_norm):.2f} skip={skipped_nonfinite} peak={pk_gb:.1f}G | {ms:.1f} ms/step",
+                flush=True,
+            )
 
     _sync_device(device)
     step_ms = ((time.perf_counter() - t0) * 1000.0) / max(args.steps, 1)
@@ -709,44 +738,144 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
         ch_only[ch] = _eval_qa_omni(model, suite, suite.hotpot_eval, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.ablation_gen_eval, disabled_channels=others, ingest_docs=False)
 
     # 6. Continual Writable Meta-Learning (100% frozen pretrained OmniDeBERTa trunk!)
+    # Tests BOTH pure graded-lattice plasticity (ExactKVBank muted so gradients drive 100% of reads!)
+    # and full Two-Speed retention + zero LM forgetting.
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    print("[omni] Phase 6: Continual writable meta-KB (frozen OmniDeBERTa trunk) ...", flush=True)
+    print("[omni] Phase 6: Continual writable meta-KB (isolated lattice plasticity + Two-Speed) ...", flush=True)
     meta_out: dict[str, Any] = {}
     if args.meta_kb_steps > 0:
         adapt_s = suite.hotpot_eval[: min(48, len(suite.hotpot_eval))]
         hold_s = suite.hotpot_eval[min(48, len(suite.hotpot_eval)) :]
-        ab = _eval_qa_omni(model, suite, adapt_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False)
-        hb = _eval_qa_omni(model, suite, hold_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False) if hold_s else {}
+        saved_ex_k, saved_ex_v = model.exact_kv_bank.keys_u, model.exact_kv_bank.vals
+        # Mute ExactKVBank so sparse meta-updates directly test writable graded-lattice plasticity!
+        model.exact_kv_bank.clear()
+        ab_lat = _eval_qa_omni(model, suite, adapt_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False)
+        hb_lat = _eval_qa_omni(model, suite, hold_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False) if hold_s else {}
         saved_req = {n: p.requires_grad for n, p in model.named_parameters()}
         for p in model.parameters():
             p.requires_grad_(False)
-        updater = SparseNodeRMSUpdater(model.memory, lr=2e-3, beta=0.95, anchor_weight=0.20, grad_clip=0.5, capture_anchor=True)
+        updater = SparseNodeRMSUpdater(
+            model.memory, lr=args.meta_kb_lr, beta=0.95, anchor_weight=args.meta_kb_anchor, grad_clip=1.0, capture_anchor=True
+        )
         model.eval()
         try:
             for _ in range(args.meta_kb_steps):
                 mb = [adapt_s[rng.randrange(len(adapt_s))] for _ in range(min(4, len(adapt_s)))]
-                mx, my, mp = suite.encode_qa_mlm_batch(mb, device=device, draft_len=16, blank_id=model.blank_token_id, always_full_mask=True)
+                mx, my, mp = suite.encode_qa_mlm_batch(
+                    mb, device=device, draft_len=16, blank_id=model.blank_token_id,
+                    no_answer_token_id=model.no_answer_token_id, always_full_mask=True,
+                )
                 leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
                 with _autocast_ctx(device, amp_dt):
                     om = model(mx, my, attn_mode="prefix_bidir", prefix_len=int(mp.item()), blank_kb=False, sparse_leaves=leaves)
                 if leaves and om["loss"] is not None:
-                    om["loss"].backward()
+                    # Focus meta-KB update on real content answer tokens + [SEP] (downweight [BLANK] 0.15x!)
+                    ol_f = om["logits"].float()
+                    o_pt = F.cross_entropy(ol_f.reshape(-1, ol_f.shape[-1]), my.reshape(-1), ignore_index=-100, reduction="none").reshape_as(my)
+                    o_v = (my != -100).float()
+                    o_w = torch.where(my == model.blank_token_id, o_v * 0.15, o_v)
+                    m_loss = (o_pt * o_w).sum() / o_w.sum().clamp(min=1.0)
+                    m_loss.backward()
                     updater.step_leaves(leaves, preserve_blank_rows=True)
                 del om, leaves
         finally:
             for n, p in model.named_parameters():
                 p.requires_grad_(saved_req[n])
-        aa = _eval_qa_omni(model, suite, adapt_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False)
-        ha = _eval_qa_omni(model, suite, hold_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False) if hold_s else {}
+        aa_lat = _eval_qa_omni(model, suite, adapt_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False)
+        ha_lat = _eval_qa_omni(model, suite, hold_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False) if hold_s else {}
+        # Restore ExactKVBank and also report Two-Speed post-meta scores
+        model.exact_kv_bank.keys_u, model.exact_kv_bank.vals = saved_ex_k, saved_ex_v
+        aa_ts = _eval_qa_omni(model, suite, adapt_s, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, ingest_docs=False)
         meta_out = {
             "meta_steps": args.meta_kb_steps,
+            "meta_lr": args.meta_kb_lr,
+            "meta_anchor": args.meta_kb_anchor,
             "touched_nodes": updater.touched_node_count,
-            "adapt_before": ab,
-            "adapt_after": aa,
-            "hold_before": hb,
-            "hold_after": ha,
+            "lattice_adapt_before": ab_lat,
+            "lattice_adapt_after": aa_lat,
+            "lattice_hold_before": hb_lat,
+            "lattice_hold_after": ha_lat,
+            "twospeed_adapt_after": aa_ts,
         }
+
+    # 7. Optional Iso-Step Dense OmniDeBERTa Control (strictly blank_kb=True, same steps & upper unfreeze!)
+    dense_ctrl_out: dict[str, Any] = {}
+    if args.train_dense_control:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        print(f"[omni] Phase 7: Training matched iso-step Dense OmniDeBERTa control ({args.steps} steps, blank_kb=True) ...", flush=True)
+        d_cfg = LatticeConfig(key_dim=64, value_dim=64, dyadic_depths=(2, 3), router_hidden_dim=64, dtype="float32", seed=args.seed)
+        d_model = OmniDeBERTaLatticeModel(
+            model_id=args.model_id,
+            lattice_config=d_cfg,
+            query_layer=args.query_layer,
+            num_queries=1,
+            num_kv_prefix_tokens=0,
+            channel_context_dim=64,
+            hyper_lora_rank=4,
+            channel_dropout_prob=0.0,
+            num_read_stages=1,
+            writer_depth="lower",
+            init_gate=0.0,
+            kv_salience_top_k=0,
+            exact_kv_top_k=0,
+            unfreeze_mode=args.unfreeze_mode,
+            dtype=amp_dt,
+            seed=args.seed,
+        ).to(device)
+        d_opt = d_model.build_optimizer(base_lr=args.lr, backbone_lr_scale=args.backbone_lr_scale, weight_decay=0.01)
+        d_rng = random.Random(args.seed)
+        d_model.train()
+        d_params = [p for p in d_model.parameters() if p.requires_grad]
+        import math as _m
+
+        for step in range(args.steps):
+            prog = float(step) / max(1.0, float(args.steps))
+            warm = min(1.0, float(step + 1) / max(1.0, 0.08 * args.steps))
+            lr_s = warm * (0.1 + 0.9 * 0.5 * (1.0 + _m.cos(_m.pi * prog)))
+            for g in d_opt.param_groups:
+                g["lr"] = float(g.get("base_lr", args.lr)) * lr_s
+            d_opt.zero_grad(set_to_none=True)
+            g_acc = max(1, int(args.grad_accum))
+            for _ in range(g_acc):
+                with _autocast_ctx(device, amp_dt):
+                    if step % 2 == 0 and not args.qa_only_steps:
+                        mc = suite.sample_lm_multichunk("train", max(1, args.batch_size // 2), 2, d_rng, device=device)
+                        curr_c = mc[:, 1, :]
+                        m_pos = (torch.rand_like(curr_c.float()) < 0.25) & (curr_c != suite.pad_id) & (curr_c != suite.eos_id)
+                        if not bool(m_pos.any().item()):
+                            m_pos[:, 1] = True
+                        o_d = d_model(curr_c.masked_fill(m_pos, suite.mask_id), curr_c.masked_fill(~m_pos, -100), attn_mode="bidir_chunk", blank_kb=True)
+                        d_loss = o_d["loss"]
+                    else:
+                        sub = [suite.qa_train[d_rng.randrange(len(suite.qa_train))] for _ in range(min(args.qa_batch_size, len(suite.qa_train)))]
+                        d_len = 24 if any(e.family in ("bird_sql", "sqlgym", "agent_tool", "dolci_tool", "swe_polybench", "bigcodebench") for e in sub) else 16
+                        qx, qy, qt = suite.encode_qa_mlm_batch(
+                            sub, device=device, max_prompt_len=args.max_prompt_len, draft_len=d_len,
+                            blank_id=d_model.blank_token_id, no_answer_token_id=d_model.no_answer_token_id,
+                        )
+                        o_d = d_model(qx, qy, attn_mode="prefix_bidir", prefix_len=int(qt.item()), blank_kb=True)
+                        ql_f = o_d["logits"].float()
+                        q_pt = F.cross_entropy(ql_f.reshape(-1, ql_f.shape[-1]), qy.reshape(-1), ignore_index=-100, reduction="none").reshape_as(qy)
+                        q_v = (qy != -100).float()
+                        q_w = torch.where(qy == d_model.blank_token_id, q_v * 0.15, q_v)
+                        d_loss = (q_pt * q_w).sum() / q_w.sum().clamp(min=1.0)
+                if bool(torch.isfinite(d_loss).item()):
+                    (d_loss / float(g_acc)).backward()
+            gn = torch.nn.utils.clip_grad_norm_(d_params, 1.0)
+            if bool(torch.isfinite(gn).item()):
+                d_opt.step()
+        dense_ctrl_out = {
+            "hotpotqa": _eval_qa_omni(d_model, suite, suite.hotpot_eval, device=device, draft_len=16, refine_steps=4, max_gen_eval=args.eval_gen_limit, blank_kb=True, ingest_docs=False),
+            "bird_sql": _eval_qa_omni(d_model, suite, suite.bird_eval, device=device, draft_len=24, max_prompt_len=args.max_prompt_len, refine_steps=6, block_size=6, max_gen_eval=args.eval_gen_limit, blank_kb=True, ingest_docs=False),
+        }
+        for fam, exs_f in suite.agent_eval.items():
+            if exs_f:
+                dense_ctrl_out[fam] = _eval_qa_omni(d_model, suite, exs_f, device=device, draft_len=24, max_prompt_len=args.max_prompt_len, refine_steps=6, block_size=6, max_gen_eval=args.eval_gen_limit, blank_kb=True, ingest_docs=False)
+        del d_model, d_opt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     report = {
         "meta": {
@@ -767,6 +896,8 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
             "hyper_lora_mode": args.hyper_lora_mode,
             "channel_dropout": args.channel_dropout,
             "channel_norm_mode": args.channel_norm_mode,
+            "kb_query_scope": args.kb_query_scope,
+            "focused_tasks": list(focused_fams),
             "no_answer_token_id": model.no_answer_token_id,
             "include_agent_tasks": bool(args.include_agent_tasks),
             "read_stages": model.num_read_stages,
@@ -787,6 +918,7 @@ def run_omnideberta_eval(args: argparse.Namespace) -> dict[str, Any]:
         "prefix_kv_cache_bench": prefix_cache_bench,
         "channel_diag_hotpotqa": {"live_norms": live_norms, "leave_one_out": ch_loo, "single_channel_only": ch_only},
         "continual_meta_kb": meta_out,
+        "iso_step_dense_control": dense_ctrl_out,
     }
     agent_lines = "".join(
         f"\n  AGENT[{k}] kb={v['kb_on']['f1']:.3f} ans_nll={v['kb_on']['ans_nll']:.3f} vs blank={v['blank_kb']['f1']:.3f} ans_nll={v['blank_kb']['ans_nll']:.3f}"
@@ -850,6 +982,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hyper-lora-rank", type=int, default=16)
     ap.add_argument("--channel-dropout", type=float, default=0.20)
     ap.add_argument("--channel-norm-mode", choices=("none", "inv_sqrt_active"), default="inv_sqrt_active")
+    ap.add_argument("--kb-query-scope", choices=("all", "draft_only"), default="all", help="draft_only queries giant lattice only at draft tokens in prefix_bidir (6-10x faster!)")
+    ap.add_argument("--focused-tasks", default="", help="Optional comma-separated subset of QA/agent families for focused high-step runs (e.g. hotpotqa,bird_sql,sqlgym)")
+    ap.add_argument("--qa-only-steps", action="store_true", help="Spend 100% of training steps on focused QA/agent tasks (skipping alternating LM steps)")
+    ap.add_argument("--train-dense-control", action="store_true", help="Also train an iso-step Dense OmniDeBERTa control (blank_kb=True) for apples-to-apples comparison")
+    ap.add_argument("--meta-kb-lr", type=float, default=2e-2)
+    ap.add_argument("--meta-kb-anchor", type=float, default=0.05)
     ap.add_argument("--max-prompt-len", type=int, default=128)
     ap.add_argument("--include-agent-tasks", action="store_true", help="Include Dolci-Tool, AgentTraj-L (SQLGym + Tools), SWE-PolyBench_Verified, BigCodeBench-Hard")
     ap.add_argument("--agent-train-per-family", type=int, default=320)

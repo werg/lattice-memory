@@ -43,8 +43,8 @@ from bench.baselines import (
     KBFFNHyperLoRA,
     KBKVEditor,
     KBMemoryTokenReader,
-    MultiQueryLatticeProjector,
     PerTokenKVWriter,
+    UnifiedKeySpace,
     _soft_rms_bound,
 )
 from bench.nano_lm import attend_kb_prefix, rms_norm
@@ -179,6 +179,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
         hyper_lora_mode: str = "direct",
         channel_dropout_prob: float = 0.20,
         channel_norm_mode: str = "none",  # "none" | "inv_sqrt_active"
+        kb_query_scope: str = "all",  # "all" | "draft_only" (queries only draft tokens in prefix_bidir -> 6-10x faster!)
         init_gate: float = 0.0,  # ReZero init: exact 0.0 step-0 noise on pretrained OmniDeBERTa Post-LN!
         num_read_stages: int = 2,
         writer_depth: str = "full",  # "full" (all 16 layers, EmbeddingGemma-2 semantic depth!) | "lower" (0..query_layer)
@@ -197,6 +198,9 @@ class OmniDeBERTaLatticeModel(nn.Module):
         if channel_norm_mode not in ("none", "inv_sqrt_active"):
             raise ValueError(f"Unsupported channel_norm_mode: {channel_norm_mode!r}; expected 'none' or 'inv_sqrt_active'")
         self.channel_norm_mode = str(channel_norm_mode)
+        if kb_query_scope not in ("all", "draft_only"):
+            raise ValueError(f"Unsupported kb_query_scope: {kb_query_scope!r}; expected 'all' or 'draft_only'")
+        self.kb_query_scope = str(kb_query_scope)
         self.unfreeze_mode = str(unfreeze_mode)
         if self.unfreeze_mode not in ("none", "upper", "all"):
             raise ValueError(f"Unsupported unfreeze_mode: {unfreeze_mode!r}")
@@ -249,15 +253,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
         self.memory = DifferentiableLatticeMemory(self.lattice_config)
         self.exact_kv_bank = ExactKVBank()
 
-        self.mq_projector = MultiQueryLatticeProjector(
-            self.hidden_size,
-            self.lattice_config.key_dim,
-            num_queries=self.num_queries,
-            seed=seed,
-        )
-        # Multi-stage iterative KB re-query projectors (1, 2, or 3 stages inside one forward!)
         self.stage_after_layers: list[int] = []
-        self.stage_projectors = nn.ModuleList()
         if self.num_read_stages >= 2 and len(self.upper_layers) >= 2:
             if self.num_read_stages == 2 or len(self.upper_layers) < 3:
                 self.stage_after_layers = [self.upper_layers[len(self.upper_layers) // 2 - 1]]
@@ -265,15 +261,17 @@ class OmniDeBERTaLatticeModel(nn.Module):
                 c1 = self.upper_layers[max(0, len(self.upper_layers) // 3 - 1)]
                 c2 = self.upper_layers[max(c1 - self.upper_layers[0] + 1, (2 * len(self.upper_layers)) // 3 - 1)]
                 self.stage_after_layers = [c1, c2] if c2 > c1 else [c1]
-            for s_i in range(len(self.stage_after_layers)):
-                self.stage_projectors.append(
-                    MultiQueryLatticeProjector(
-                        self.hidden_size,
-                        self.lattice_config.key_dim,
-                        num_queries=self.num_queries,
-                        seed=seed + 7919 * (s_i + 1),
-                    )
-                )
+
+        # ONE canonical key space shared across writing (at query_layer), reading (stage 0 & stage > 0),
+        # multi-query offsets, ExactKVBank, and DifferentiableLatticeMemory!
+        self.mq_projector = UnifiedKeySpace(
+            self.hidden_size,
+            self.lattice_config.key_dim,
+            num_queries=self.num_queries,
+            num_extra_stages=len(self.stage_after_layers),
+            seed=seed,
+        )
+        self.stage_projectors = nn.ModuleList()  # kept empty for backward-compat attribute access
 
         # Shared-backbone per-token KV writer (ZERO duplicate attention layers! OmniDeBERTa ITSELF
         # runs bidir_chunk during causal ingestion and reverse_causal_suffix during hindsight!)
@@ -522,13 +520,16 @@ class OmniDeBERTaLatticeModel(nn.Module):
         value = attn_mod.split_heads(attn_mod.value_proj(hidden))
 
         # Channel 2: Pre-bias additive K/V edits (no RoPE fighting delta_k in DeBERTa!)
+        st_kb = int(kb_payload.get("slice_start", 0)) if kb_payload is not None else 0
         if kb_payload is not None:
             dk = kb_payload["delta_k"].get(layer_idx)
             dv = kb_payload["delta_v"].get(layer_idx)
             if dk is not None:
-                key = key + dk.transpose(1, 2).to(device=key.device, dtype=key.dtype)
+                dk_t = dk.transpose(1, 2).to(device=key.device, dtype=key.dtype)
+                key = (key + dk_t) if st_kb == 0 else torch.cat((key[:, :, :st_kb, :], key[:, :, st_kb:, :] + dk_t), dim=2)
             if dv is not None:
-                value = value + dv.transpose(1, 2).to(device=value.device, dtype=value.dtype)
+                dv_t = dv.transpose(1, 2).to(device=value.device, dtype=value.dtype)
+                value = (value + dv_t) if st_kb == 0 else torch.cat((value[:, :, :st_kb, :], value[:, :, st_kb:, :] + dv_t), dim=2)
 
         if prefix_kv is not None:
             pk_c, pv_c = prefix_kv
@@ -554,7 +555,11 @@ class OmniDeBERTaLatticeModel(nn.Module):
             pv = kb_payload["prefix_v"].get(layer_idx)
             if pk is not None and pv is not None:
                 sink = kb_payload["prefix_sink"].get(layer_idx)
-                attn_out = attn_out + attend_kb_prefix(query, pk, pv, 1.0 / attn_mod.scale, sink_logit=sink)
+                if st_kb == 0:
+                    attn_out = attn_out + attend_kb_prefix(query, pk, pv, 1.0 / attn_mod.scale, sink_logit=sink)
+                else:
+                    p_add = attend_kb_prefix(query[:, :, st_kb:, :], pk, pv, 1.0 / attn_mod.scale, sink_logit=sink)
+                    attn_out = torch.cat((attn_out[:, :, :st_kb, :], attn_out[:, :, st_kb:, :] + p_add), dim=2)
 
         attn_out = attn_out.transpose(1, 2).contiguous().reshape(*hidden.shape[:-1], -1)
         attn_res = layer.attention.output(attn_out, hidden)
@@ -574,15 +579,18 @@ class OmniDeBERTaLatticeModel(nn.Module):
 
         # Channel 3: Direct per-token nonlinear FFN fast weights (A_kb, B_kb)
         if kb_payload is not None and kb_payload["ffn_lora_cb"] is not None:
-            d_ffn = kb_payload["ffn_lora_cb"](layer_idx, rms_norm(attn_res))
+            xn_in = rms_norm(attn_res if st_kb == 0 else attn_res[:, st_kb:, :])
+            d_ffn = kb_payload["ffn_lora_cb"](layer_idx, xn_in)
             if d_ffn is not None:
-                ffn_out = ffn_out + d_ffn.to(device=ffn_out.device, dtype=ffn_out.dtype)
+                d_ffn_t = d_ffn.to(device=ffn_out.device, dtype=ffn_out.dtype)
+                ffn_out = (ffn_out + d_ffn_t) if st_kb == 0 else torch.cat((ffn_out[:, :st_kb, :], ffn_out[:, st_kb:, :] + d_ffn_t), dim=1)
 
         # Channel 4: Full-lattice multi-layer control/steering vectors
         if kb_payload is not None:
             ctrl = kb_payload["control_deltas"].get(layer_idx)
             if ctrl is not None:
-                ffn_out = ffn_out + ctrl.to(device=ffn_out.device, dtype=ffn_out.dtype)
+                c_t = ctrl.to(device=ffn_out.device, dtype=ffn_out.dtype)
+                ffn_out = (ffn_out + c_t) if st_kb == 0 else torch.cat((ffn_out[:, :st_kb, :], ffn_out[:, st_kb:, :] + c_t), dim=1)
         if return_kv:
             return ffn_out, key_all, val_all
         return ffn_out
@@ -596,8 +604,9 @@ class OmniDeBERTaLatticeModel(nn.Module):
         num_chunks_per_seq: int = 1,
         prefix_len: int | None = None,
         through_layer: int | None = None,
+        tap_layer: int | None = None,
         draft_override: tuple[int, torch.Tensor] | None = None,  # (start_idx, embeds [B, D, H])
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None, Any, tuple[int, int, int] | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None, Any, tuple[int, int, int] | None, torch.Tensor | None]:
         if attention_mask is None:
             attention_mask = input_ids != self.pad_token_id
         mod_ids = self.om.model.get_modality_ids(input_ids)
@@ -617,9 +626,12 @@ class OmniDeBERTaLatticeModel(nn.Module):
             hidden = hidden.view(b_seq, c_cnt * w_len, self.hidden_size)
             routing = None  # text-only reverse-causal suffix hindsight
         end_li = self.query_layer if through_layer is None else max(0, min(self.num_layers - 1, int(through_layer)))
+        tapped: torch.Tensor | None = None
         for li in range(end_li + 1):
             hidden = self._run_om_layer(li, hidden, add_mask, rel_pos, rel_emb, routing, kb_payload=None)
-        return hidden, add_mask, rel_pos, rel_emb, routing, rc_info
+            if tap_layer is not None and li == int(tap_layer):
+                tapped = hidden
+        return hidden, add_mask, rel_pos, rel_emb, routing, rc_info, tapped
 
     def encode_per_token_kv(
         self,
@@ -633,20 +645,30 @@ class OmniDeBERTaLatticeModel(nn.Module):
         num_chunks_per_seq: int = 1,
         use_suffix: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode docs/chunks using the shared OmniDeBERTa trunk (default: ALL 16 layers for full
-        EmbeddingGemma-2-aligned semantics and zero duplicate writer attention stack!)."""
+        """Encode docs/chunks using the shared OmniDeBERTa trunk:
+        - **Keys** are tapped at exact ``query_layer`` (layer 7) through the single canonical
+          ``UnifiedKeySpace`` so write keys and read queries live in ONE exact shared key space!
+        - **Values** come from full depth (all 16 layers, EmbeddingGemma-2 semantic depth!)."""
         pid = self.pad_token_id if pad_id is None else int(pad_id)
         valid_mask = (doc_ids != pid) if pid >= 0 else torch.ones_like(doc_ids, dtype=torch.bool)
         mode = "reverse_causal_suffix" if (use_suffix and num_chunks_per_seq > 1) else "bidir_chunk"
         end_li = (self.num_layers - 1) if self.writer_depth == "full" else self.query_layer
         ctx = torch.no_grad() if detach_backbone else torch.enable_grad()
         with ctx:
-            h_doc, _, _, _, _, rc_info = self._encode_lower(
-                doc_ids, valid_mask, attn_mode=mode, num_chunks_per_seq=num_chunks_per_seq, through_layer=end_li
+            h_doc, _, _, _, _, rc_info, h_key = self._encode_lower(
+                doc_ids,
+                valid_mask,
+                attn_mode=mode,
+                num_chunks_per_seq=num_chunks_per_seq,
+                through_layer=end_li,
+                tap_layer=self.query_layer,
             )
+            if h_key is None:
+                h_key = h_doc
             if rc_info is not None:
                 b_seq, c_cnt, w_len = rc_info
                 h_doc = h_doc.view(b_seq * c_cnt, w_len, self.hidden_size)
+                h_key = h_key.view(b_seq * c_cnt, w_len, self.hidden_size)
             emb_raw = self.om.model.embeddings.word_embeddings(doc_ids)
             if self.om.model.embeddings.embed_proj is not None:
                 emb_proj = rms_norm(self.om.model.embeddings.embed_proj(emb_raw))
@@ -660,6 +682,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
             cue_positions=cue_positions,
             end_positions=end_positions,
             mq_projector=self.mq_projector,
+            h_key_override=h_key,
             salience_top_k=top_k,
             h_target_override=emb_proj.to(h_doc.dtype),
             num_chunks_per_seq=num_chunks_per_seq,
@@ -700,25 +723,35 @@ class OmniDeBERTaLatticeModel(nn.Module):
         total = 0
         try:
             batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+            ex_t_list: list[torch.Tensor] = []
+            ex_d_list: list[torch.Tensor] = []
             dev = next(self.parameters()).device
             for st in range(0, doc_ids.shape[0], batch_size):
-                b_ids = doc_ids[st : st + batch_size].to(dev)
-                kb, vb, mb, _, _ = self.encode_per_token_kv(
+                end = min(st + batch_size, doc_ids.shape[0])
+                b_ids = doc_ids[st:end].to(dev)
+                kb, vb, mb, tb, _ = self.encode_per_token_kv(
                     b_ids, detach_backbone=True, salience_top_k=salience_top_k, use_suffix=False
                 )
+                db = torch.arange(st, end, device=dev, dtype=torch.long).unsqueeze(1).expand_as(mb)
                 vk, vv = kb[mb], vb[mb]
                 if vk.shape[0] > 0:
                     batches.append((vk, vv))
+                    ex_t_list.append(tb[mb])
+                    ex_d_list.append(db[mb])
                     total += int(vk.shape[0])
             if batches:
                 self.memory.write_two_pass(batches, clear_first=clear_first)
                 if self.exact_kv_top_k > 0:
                     all_k = torch.cat([b[0] for b in batches], dim=0)
                     all_v = torch.cat([b[1] for b in batches], dim=0)
-                    if not clear_first and self.exact_kv_bank.keys_u is not None and self.exact_kv_bank.vals is not None:
-                        all_k = torch.cat((self.exact_kv_bank.keys_u.to(all_k.device, all_k.dtype), all_k), dim=0)
-                        all_v = torch.cat((self.exact_kv_bank.vals.to(all_v.device, all_v.dtype), all_v), dim=0)
-                    self.exact_kv_bank.set_entries(all_k, all_v)
+                    all_t = torch.cat(ex_t_list, dim=0)
+                    all_d = torch.cat(ex_d_list, dim=0)
+                    if clear_first or self.exact_kv_bank.keys_u is None or self.exact_kv_bank.vals is None:
+                        self.exact_kv_bank.set_entries(all_k, all_v, target_ids=all_t, doc_ids=all_d)
+                    else:
+                        if self.exact_kv_bank.doc_ids is not None and self.exact_kv_bank.doc_ids.numel() > 0:
+                            all_d = all_d + (int(self.exact_kv_bank.doc_ids.max().item()) + 1)
+                        self.exact_kv_bank.append_entries(all_k, all_v, target_ids=all_t, doc_ids=all_d)
             elif clear_first:
                 self.memory.clear()
                 self.exact_kv_bank.clear()
@@ -729,8 +762,9 @@ class OmniDeBERTaLatticeModel(nn.Module):
 
     def _build_kb_payload(
         self,
-        h_mid: torch.Tensor,
+        h_mid_full: torch.Tensor,
         *,
+        slice_start: int = 0,
         kb_dropout: float = 0.0,
         blank_kb: bool = False,
         sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
@@ -738,12 +772,13 @@ class OmniDeBERTaLatticeModel(nn.Module):
         direct_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         exact_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         disabled_channels: Sequence[str] | None = None,
-        projector: MultiQueryLatticeProjector | None = None,
+        stage_idx: int = 0,
     ) -> tuple[dict[str, Any], torch.Tensor, dict[str, torch.Tensor]]:
+        h_mid = h_mid_full[:, slice_start:, :] if (slice_start > 0 and slice_start < h_mid_full.shape[1]) else h_mid_full
         bsz, seq_len, _ = h_mid.shape
         rich_k = self.num_queries * (1 + self.memory.num_levels + self.lattice_config.num_paths)
         off = frozenset(disabled_channels) if disabled_channels else frozenset()
-        proj = self.mq_projector if projector is None else projector
+        proj = self.mq_projector
 
         if blank_kb:
             slots = h_mid.new_zeros((bsz, seq_len, rich_k, self.lattice_config.value_dim))
@@ -751,7 +786,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
             aux_loss = h_mid.new_zeros((), dtype=torch.float32)
         elif direct_kv is not None:
             k_mem, v_mem = direct_kv
-            multi_q = proj(rms_norm(h_mid))
+            multi_q = proj.encode_read_queries(h_mid_full, stage_idx=stage_idx, slice_start=slice_start)
             n_mem = int(k_mem.shape[0])
             if n_mem == 0:
                 slots = h_mid.new_zeros((bsz, seq_len, 1, self.lattice_config.value_dim))
@@ -770,7 +805,10 @@ class OmniDeBERTaLatticeModel(nn.Module):
                     slots = v_mem.to(device=h_mid.device, dtype=h_mid.dtype).index_select(0, top_idx.reshape(-1)).view(bsz, seq_len, cap, -1)
             aux_loss = 0.5 * proj.diversity_loss(multi_q) if self.training else h_mid.new_zeros(())
         else:
-            multi_q = proj(rms_norm(h_mid))
+            multi_q = torch.nan_to_num(
+                proj.encode_read_queries(h_mid_full, stage_idx=stage_idx, slice_start=slice_start),
+                nan=0.0, posinf=10.0, neginf=-10.0,
+            )
             if self.training and sparse_leaves is None and torch.is_grad_enabled() and h_mid.is_cuda:
                 # Recompute closed-loop 7-level FP32 walker intermediates during backward instead of holding
                 # ~25 GB of per-level (B*T*Q, P, value_dim) tensors simultaneously across stages!
@@ -919,6 +957,10 @@ class OmniDeBERTaLatticeModel(nn.Module):
 
     def _slice_kb_pack_from(self, pack: dict[str, Any], start_idx: int) -> dict[str, Any]:
         """Slice per-position tensors of a cached ``kb_pack`` to ``[:, start_idx:, ...]`` for O(W) prefix KV caching."""
+        if int(pack.get("slice_start", 0)) == int(start_idx):
+            out_p = dict(pack)
+            out_p["slice_start"] = 0
+            return out_p
         dk = {li: v[:, start_idx:] for li, v in pack["delta_k"].items()}
         dv = {li: v[:, start_idx:] for li, v in pack["delta_v"].items()}
         pk = {li: v[:, start_idx:] for li, v in pack["prefix_k"].items()}
@@ -1018,10 +1060,15 @@ class OmniDeBERTaLatticeModel(nn.Module):
                 pref_k_cache[li] = k_li[:, :, :p_cut, :].contiguous()
                 pref_v_cache[li] = v_li[:, :, :p_cut, :].contiguous()
         else:
-            hidden, add_mask, rel_pos, rel_emb, routing, _ = self._encode_lower(
+            hidden, add_mask, rel_pos, rel_emb, routing, _, _ = self._encode_lower(
                 input_ids, attention_mask, attn_mode=attn_mode, prefix_len=prefix_len, draft_override=draft_override
             )
         stage_packs_out: dict[int, dict[str, Any]] | None = {} if (return_stage_packs or do_cache_pref) else None
+        kb_slice_start = (
+            int(prefix_len)
+            if (self.kb_query_scope == "draft_only" and attn_mode == "prefix_bidir" and prefix_len is not None and 0 < int(prefix_len) < int(hidden.shape[1]))
+            else 0
+        )
         if cached_stage_packs is not None and -1 in cached_stage_packs:
             # Loop reuse: skip router, Kuhn, giant-lattice gather & ExactKVBank lookup — reuse loop-0 payload!
             kb_pack = cached_stage_packs[-1]
@@ -1030,6 +1077,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
         else:
             kb_pack, aux_l, diag = self._build_kb_payload(
                 hidden,
+                slice_start=kb_slice_start,
                 kb_dropout=kb_dropout,
                 blank_kb=blank_kb,
                 sparse_leaves=sparse_leaves,
@@ -1038,6 +1086,8 @@ class OmniDeBERTaLatticeModel(nn.Module):
                 exact_kv=exact_kv,
                 disabled_channels=disabled_channels,
             )
+            if kb_slice_start > 0:
+                kb_pack["slice_start"] = kb_slice_start
         if stage_packs_out is not None:
             stage_packs_out[-1] = kb_pack
         aux_list = [aux_l]
@@ -1055,9 +1105,9 @@ class OmniDeBERTaLatticeModel(nn.Module):
                     aux_s = hidden.new_zeros((), dtype=torch.float32)
                     diag_s: dict[str, Any] = {}
                 else:
-                    proj_s: MultiQueryLatticeProjector = self.stage_projectors[stage_map[li]]  # type: ignore[assignment]
                     kb_pack, aux_s, diag_s = self._build_kb_payload(
                         hidden,
+                        slice_start=kb_slice_start,
                         kb_dropout=kb_dropout,
                         blank_kb=blank_kb,
                         sparse_leaves=sparse_leaves,
@@ -1065,8 +1115,10 @@ class OmniDeBERTaLatticeModel(nn.Module):
                         direct_kv=direct_kv,
                         exact_kv=exact_kv,
                         disabled_channels=disabled_channels,
-                        projector=proj_s,
+                        stage_idx=stage_map[li] + 1,
                     )
+                    if kb_slice_start > 0:
+                        kb_pack["slice_start"] = kb_slice_start
                 if stage_packs_out is not None:
                     stage_packs_out[li] = kb_pack
                 aux_list.append(aux_s)
@@ -1079,9 +1131,18 @@ class OmniDeBERTaLatticeModel(nn.Module):
         pre_logits = self.om.lm_head(hidden)
         mtr_cb = kb_pack["mtr_cb"]
         active_mtr_holder = kb_pack.get("mtr_holder", [])
+        st_mtr = int(kb_pack.get("slice_start", 0))
         if mtr_cb is not None:
-            d_mtr = mtr_cb(hidden, pre_logits.float())
-            logits = self.om.lm_head(hidden + d_mtr.to(hidden.dtype)) if d_mtr is not None else pre_logits
+            if st_mtr == 0:
+                d_mtr = mtr_cb(hidden, pre_logits.float())
+                logits = self.om.lm_head(hidden + d_mtr.to(hidden.dtype)) if d_mtr is not None else pre_logits
+            else:
+                d_mtr = mtr_cb(hidden[:, st_mtr:, :], pre_logits[:, st_mtr:, :].float())
+                if d_mtr is not None:
+                    l_post = self.om.lm_head(hidden[:, st_mtr:, :] + d_mtr.to(hidden.dtype))
+                    logits = torch.cat((pre_logits[:, :st_mtr, :], l_post), dim=1)
+                else:
+                    logits = pre_logits
         else:
             logits = pre_logits
 
@@ -1216,7 +1277,7 @@ class OmniDeBERTaLatticeModel(nn.Module):
     ) -> tuple[int, torch.Tensor]:
         d_ids = seq[:, prefix_len : prefix_len + draft_len]
         mod_d = self.om.model.get_modality_ids(d_ids)
-        base_d = self.om.model.embeddings(d_ids, torch.ones_like(d_ids, dtype=torch.bool), mod_d)
+        base_d = self.om.model.embeddings(d_ids, d_ids != self.pad_token_id, mod_d)
         blended = self.soft_draft_carry.build_embeds(
             base_d,
             open_mask,
@@ -1365,8 +1426,12 @@ class OmniDeBERTaLatticeModel(nn.Module):
                     last_h = out["hidden"][:, p_len : p_len + d_len, :]
                     last_l = d_raw
             d_logits = d_raw.float()
-            # Match OmniDeBERTaGenerationMixin: block special tokens >= mask_token_id except [BLANK], [SEP], and single-token [UNUSED0] abstention!
+            # Match OmniDeBERTaGenerationMixin: block special tokens >= mask_token_id (plus pad/bos) except [BLANK], [SEP], and [UNUSED0]!
             d_logits[..., special_from:] = -1e9
+            if 0 <= self.pad_token_id < d_logits.shape[-1]:
+                d_logits[..., self.pad_token_id] = -1e9
+            if 0 <= self.bos_token_id < d_logits.shape[-1]:
+                d_logits[..., self.bos_token_id] = -1e9
             d_logits[..., self.eos_token_id] = d_raw[..., self.eos_token_id].float()
             d_logits[..., self.blank_token_id] = d_raw[..., self.blank_token_id].float()
             if self.no_answer_token_id >= 0 and self.no_answer_token_id < d_logits.shape[-1]:
@@ -1491,21 +1556,35 @@ class OmniDeBERTaLatticeModel(nn.Module):
             kept.append(t)
         return tok.decode(kept, skip_special_tokens=True).strip()
 
-    def build_optimizer(self, *, base_lr: float = 1e-3, backbone_lr_scale: float = 0.05, weight_decay: float = 0.01) -> torch.optim.AdamW:
+    def build_optimizer(
+        self,
+        *,
+        base_lr: float = 1e-3,
+        backbone_lr_scale: float = 0.05,
+        walker_lr_scale: float = 0.15,
+        weight_decay: float = 0.01,
+    ) -> torch.optim.AdamW:
         bb_params: list[nn.Parameter] = []
+        walk_params: list[nn.Parameter] = []
         kb_params: list[nn.Parameter] = []
         for n, p in self.named_parameters():
             if not p.requires_grad:
                 continue
             if n.startswith("om."):
                 bb_params.append(p)
+            elif n.startswith("memory.walker.") or n.startswith("memory.router."):
+                walk_params.append(p)
             else:
                 kb_params.append(p)
         groups = []
         if kb_params:
-            groups.append({"params": kb_params, "lr": base_lr, "weight_decay": weight_decay})
+            groups.append({"params": kb_params, "lr": base_lr, "base_lr": base_lr, "weight_decay": weight_decay})
+        if walk_params:
+            w_lr = base_lr * walker_lr_scale
+            groups.append({"params": walk_params, "lr": w_lr, "base_lr": w_lr, "weight_decay": weight_decay})
         if bb_params:
-            groups.append({"params": bb_params, "lr": base_lr * backbone_lr_scale, "weight_decay": weight_decay})
+            b_lr = base_lr * backbone_lr_scale
+            groups.append({"params": bb_params, "lr": b_lr, "base_lr": b_lr, "weight_decay": weight_decay})
         return torch.optim.AdamW(groups, fused=torch.cuda.is_available() and any(p.is_cuda for p in kb_params))
 
 

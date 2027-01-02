@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
-from lattice_memory import compression, core, merger, schema
+from lattice_memory import compression, core, episodic, merger, schema
+from lattice_memory.episodic import (
+    CausalDocMomentum,
+    ContinuousCopyGate,
+    DeltaNetUnifiedKeySpace,
+    ExactKVBank,
+    FP32SparseDeltaMetaKB,
+    GatedDeltaNetBlock,
+    HybridCopyGate,
+    KeyEchoCodec,
+    MultiHopBridgeRefiner,
+    NegativeKeyQueue,
+    UnifiedKeySpace,
+    WalkTrajectoryDeltaNet,
+    retrieval_infonce_loss,
+)
 from lattice_memory.compression import (
     LatticeFootprint,
     PruningReport,
@@ -52,12 +67,14 @@ from lattice_memory.schema import KBByteAccounting, RetrievedBank
 
 __all__ = [
     "core",
+    "episodic",
     "merger",
     "compression",
     "schema",
     "KBByteAccounting",
     "RetrievedBank",
     *core.__all__,
+    *episodic.__all__,
     *merger.__all__,
     *compression.__all__,
 ]

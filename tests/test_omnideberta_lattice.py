@@ -96,6 +96,17 @@ def test_omnideberta_lattice_zero_leak_and_blank_parity() -> None:
     assert m.decode_generated(tok, torch.tensor([m.no_answer_token_id, m.eos_token_id, m.blank_token_id])) == "NO_ANSWER"
     assert m.decode_generated(tok, torch.tensor([m.blank_token_id, m.no_answer_token_id, m.eos_token_id])) == "NO_ANSWER"
 
+    # Step-0 Unified Single Key Space invariant: write key & read query q0 on identical context have cos == 1.000!
+    with torch.no_grad():
+        wk_id, _, _, _, _ = m.encode_per_token_kv(ids, pad_id=-1, salience_top_k=0, use_suffix=False)
+        h_rd, _, _, _, _, _, _ = m._encode_lower(ids, torch.ones_like(ids, dtype=torch.bool), attn_mode="bidir_chunk")
+        rq_id = m.mq_projector.encode_read_queries(h_rd[:, :-1, :], stage_idx=0)
+        cos_0 = (wk_id.float() * rq_id[:, :, 0, :].float()).sum(dim=-1)
+        assert float(cos_0.min().item()) > 0.9999, f"Expected step-0 exact key alignment, got min cos={cos_0.min().item()}"
+        # Multi-query heads q_1..q_{Q-1} also start aligned in the same canonical key space!
+        cos_all = (wk_id.unsqueeze(-2).float() * rq_id.float()).sum(dim=-1)
+        assert float(cos_all.mean().item()) > 0.95, f"Expected Q heads aligned at step 0, got mean cos={cos_all.mean().item()}"
+
     # Live gradients through Two-Speed ExactKVBank + all 5 wide channels
     m.train()
     docs = torch.randint(10, 5000, (2, 8))
@@ -218,6 +229,19 @@ def test_prefix_kv_cache_exact_parity_and_inv_sqrt_norm() -> None:
         assert diff_l < 1e-4, f"Prefix KV cache logit drift: {diff_l}"
         assert diff_h < 1e-4, f"Prefix KV cache hidden drift: {diff_h}"
         assert torch.equal(g_c, g_u), f"Prefix KV cache token mismatch: {g_c} vs {g_u}"
+
+        # Also verify kb_query_scope="draft_only" preserves exact prefix KV cache parity & 0.0 prompt->KB overhead!
+        m.kb_query_scope = "draft_only"
+        g_dc, h_dc, l_dc = m.generate_mask_predict(
+            p_in, draft_len=6, refine_steps=3, use_soft_carry=True, reuse_kb=True, use_prefix_kv_cache=True, blank_kb=False, return_state=True
+        )
+        g_du, h_du, l_du = m.generate_mask_predict(
+            p_in, draft_len=6, refine_steps=3, use_soft_carry=True, reuse_kb=True, use_prefix_kv_cache=False, blank_kb=False, return_state=True
+        )
+        assert float((l_dc - l_du).abs().max().item()) < 1e-4
+        assert float((h_dc - h_du).abs().max().item()) < 1e-4
+        assert torch.equal(g_dc, g_du)
+        m.kb_query_scope = "all"
 
 
 def test_agent_datasets_zero_group_leak_and_metrics() -> None:
